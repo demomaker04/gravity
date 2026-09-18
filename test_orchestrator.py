@@ -29,10 +29,11 @@ class RecordingRunner:
         self.error = error
         self.calls = []
 
-    def execute(self, code, challenge, user_id, mode):
-        self.calls.append((code, challenge["slug"], user_id, mode))
+    def execute(self, code, challenge, identity):
+        self.calls.append((code, challenge["slug"], identity))
         if self.error:
             raise self.error
+        self.result["execution_id"] = identity.execution_id
         return self.result
 
 
@@ -73,6 +74,8 @@ class ExecutionOrchestratorTests(unittest.TestCase):
             runner=self.runner,
             db_factory=server.db,
             clock=lambda: "2026-01-01T00:00:00Z",
+            identity_clock=lambda: 100.0,
+            execution_lifetime=30.0,
         )
 
     def _execution_count(self):
@@ -82,23 +85,34 @@ class ExecutionOrchestratorTests(unittest.TestCase):
         finally:
             con.close()
 
+    @staticmethod
+    def _challenge_id(slug):
+        con = server.db()
+        try:
+            return con.execute("SELECT id FROM challenges WHERE slug=?", (slug,)).fetchone()["id"]
+        finally:
+            con.close()
+
     def test_valid_run_delegates_to_runner_with_run_mode(self):
         result = self.orchestrator.execute(
             self.user_id, "structured-output", "candidate", "run"
         )
 
-        self.assertTrue(result["execution_id"].startswith("characterization-"))
-        self.assertEqual(
-            self.runner.calls,
-            [("candidate", "structured-output", self.user_id, "run")],
-        )
+        identity = self.runner.calls[0][2]
+        self.assertEqual(result["execution_id"], identity.execution_id)
+        self.assertEqual(identity.user_id, self.user_id)
+        self.assertEqual(identity.challenge_id, self._challenge_id("structured-output"))
+        self.assertEqual(identity.challenge_slug, "structured-output")
+        self.assertEqual(identity.mode, "run")
+        self.assertEqual(identity.issued_at, 100.0)
+        self.assertEqual(identity.expires_at, 130.0)
 
     def test_valid_submit_delegates_to_runner_with_submit_mode(self):
         self.orchestrator.execute(
             self.user_id, "structured-output", "candidate", "submit"
         )
 
-        self.assertEqual(self.runner.calls[0][3], "submit")
+        self.assertEqual(self.runner.calls[0][2].mode, "submit")
 
     def test_unknown_challenge_is_rejected(self):
         with self.assertRaisesRegex(
