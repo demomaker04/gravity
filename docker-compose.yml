@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      CODEFORGE_DB: /data/codeforge.db
+      LLM_PROVIDER: mock
+    volumes: ["codeforge_data:/data"]
+volumes:
+  codeforge_data:

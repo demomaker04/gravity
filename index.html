@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CodeForge — Build Real AI Engineering Skills</title>
+    <meta name="description" content="Practice LLM applications, tool calling, RAG, agents, evaluation, production AI, and AI security through executable engineering challenges." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <main class="main-content">
+        <header class="topbar">
+          <a class="brand" href="#dashboard" aria-label="CodeForge dashboard"><span class="brand-mark">◇</span><span>CodeForge</span></a>
+          <nav class="global-nav" aria-label="Primary navigation">
+            <a class="nav-item" href="#dashboard" data-view="dashboard">Learn</a>
+            <a class="nav-item" href="#challenges" data-view="challenges">Challenges</a>
+            <a class="nav-item" href="#interviews" data-view="interviews">Interviews</a>
+            <a class="nav-item" href="#discuss" data-view="discuss">Community</a>
+          </nav>
+          <div class="top-actions">
+            <a class="utility-link" href="#progress" data-view="progress">Progress</a>
+            <a class="utility-link" href="#settings" data-view="settings">Profile</a>
+            <button class="icon-button" title="Search" aria-label="Search">⌕</button>
+            <button class="theme-toggle" type="button" onclick="toggleCodeForgeTheme()" aria-label="Toggle light and dark theme">☀ / ☾</button>
+            <button class="mobile-menu-button" type="button" aria-label="Open navigation" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
+            <div id="auth-actions"></div>
+          </div>
+          <span id="page-label" class="sr-only" aria-live="polite">Dashboard</span>
+        </header>
+        <div id="mobile-nav" class="mobile-nav" hidden>
+          <a class="nav-item" href="#dashboard" data-view="dashboard">Learn</a>
+          <a class="nav-item" href="#challenges" data-view="challenges">Challenges</a>
+          <a class="nav-item" href="#interviews" data-view="interviews">Interviews</a>
+          <a class="nav-item" href="#discuss" data-view="discuss">Community</a>
+          <a class="nav-item" href="#progress" data-view="progress">Progress</a>
+          <a class="nav-item" href="#settings" data-view="settings">Profile & Settings</a>
+        </div>
+        <div id="app-view" class="content"></div>
+      </main>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>
