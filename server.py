@@ -9,6 +9,7 @@ from evaluator import (HIDDEN_CASES, VISIBLE_CASES, STRUCTURED_HIDDEN_CASES,
                        STRUCTURED_VISIBLE_CASES, FIRST_LLM_HIDDEN_CASES,
                        FIRST_LLM_VISIBLE_CASES, evaluate, evaluate_structured,
                        evaluate_first_llm)
+from execution import ExecutionOrchestrator, ExecutionValidationError
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.getenv("CODEFORGE_DB", ROOT / "codeforge.db"))
@@ -552,9 +553,12 @@ class API(BaseHTTPRequestHandler):
         user=user_for(self.headers)
         if not user:return self.send_json({"error":"authentication required"},401)
         if path=="/api/executions":
-            slug=data.get("slug"); code=data.get("code",""); con=db(); challenge=con.execute("SELECT * FROM challenges WHERE slug=?",(slug,)).fetchone()
-            if not challenge or not challenge["executable"]: con.close(); return self.send_json({"error":"challenge is not executable yet"},400)
-            result=Runner().execute(code,challenge,user["id"],data.get("mode","run")); eid=result["execution_id"]; started=now(); con.execute("INSERT INTO executions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(eid,user["id"],challenge["id"],started,now(),result["status"],result["duration_ms"],result["llm_calls"],result["tool_calls"],result["token_usage"],result["tests_passed"],result["tests_total"],result["score"],json.dumps(result))); con.commit(); con.close(); return self.send_json(result)
+            slug=data.get("slug"); code=data.get("code",""); mode=data.get("mode","run")
+            try:
+                result=ExecutionOrchestrator().execute(user["id"],slug,code,mode)
+            except ExecutionValidationError as exc:
+                return self.send_json({"error":str(exc)},400)
+            return self.send_json(result)
         if path=="/api/submissions":
             exec_id=data.get("execution_id"); con=db(); ex=con.execute("SELECT * FROM executions WHERE id=? AND user_id=?",(exec_id,user["id"])).fetchone()
             if not ex: con.close(); return self.send_json({"error":"execution not found"},404)
