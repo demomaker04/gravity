@@ -2,5 +2,11 @@
 
 from .orchestrator import ExecutionOrchestrator, ExecutionValidationError
 from .identity import ExecutionIdentity
+from .policy import ChallengePolicy
 
-__all__ = ["ExecutionIdentity", "ExecutionOrchestrator", "ExecutionValidationError"]
+__all__ = [
+    "ChallengePolicy",
+    "ExecutionIdentity",
+    "ExecutionOrchestrator",
+    "ExecutionValidationError",
+]

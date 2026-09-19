@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import server
-from execution import ExecutionOrchestrator, ExecutionValidationError
+from execution import ChallengePolicy, ExecutionOrchestrator, ExecutionValidationError
 
 
 class RecordingRunner:
@@ -29,8 +29,8 @@ class RecordingRunner:
         self.error = error
         self.calls = []
 
-    def execute(self, code, challenge, identity):
-        self.calls.append((code, challenge["slug"], identity))
+    def execute(self, code, challenge, identity, policy):
+        self.calls.append((code, challenge["slug"], identity, policy))
         if self.error:
             raise self.error
         self.result["execution_id"] = identity.execution_id
@@ -99,6 +99,11 @@ class ExecutionOrchestratorTests(unittest.TestCase):
         )
 
         identity = self.runner.calls[0][2]
+        policy = self.runner.calls[0][3]
+        self.assertIsInstance(policy, ChallengePolicy)
+        self.assertTrue(policy.llm_enabled)
+        self.assertEqual(policy.allowed_tools, frozenset())
+        self.assertIsNot(policy, identity)
         self.assertEqual(result["execution_id"], identity.execution_id)
         self.assertEqual(identity.user_id, self.user_id)
         self.assertEqual(identity.challenge_id, self._challenge_id("structured-output"))

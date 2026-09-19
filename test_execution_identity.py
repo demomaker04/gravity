@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import server
-from execution import ExecutionIdentity
+from execution import ChallengePolicy, ExecutionIdentity
 
 
 class StubProvider:
@@ -83,7 +83,7 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
             self.socket_path,
             token,
             identity or self.identity,
-            allowed_tools or [],
+            ChallengePolicy(llm_enabled=True, allowed_tools=frozenset(allowed_tools or [])),
             self.budget,
             clock=clock,
         )
@@ -146,7 +146,9 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
             expires_at=issued_at + 60,
         )
         with patch.object(server.shutil, "which", return_value=None):
-            return server.RealRunner().execute(code, challenge, identity)
+            return server.RealRunner().execute(
+                code, challenge, identity, ChallengePolicy.from_challenge(challenge)
+            )
 
     def test_valid_token_is_accepted_by_expected_operation(self):
         token = self.start_gateway()
@@ -189,14 +191,14 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
             str(Path(self.gateway_dir.name) / "gateway-a.sock"),
             token_a,
             self.identity,
-            [],
+            ChallengePolicy(llm_enabled=True, allowed_tools=frozenset()),
             self.budget,
         )
         gateway_b = server.ExecutionGateway(
             str(Path(self.gateway_dir.name) / "gateway-b.sock"),
             token_b,
             self.identity,
-            [],
+            ChallengePolicy(llm_enabled=True, allowed_tools=frozenset()),
             self.budget,
         )
         with patch.object(server, "provider", return_value=self.provider):
@@ -282,9 +284,9 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
         tokens = []
         original_init = server.ExecutionGateway.__init__
 
-        def recording_init(instance, socket_path, token, identity, allowed_tools, budget):
+        def recording_init(instance, socket_path, token, identity, policy, budget):
             tokens.append(token)
-            original_init(instance, socket_path, token, identity, allowed_tools, budget)
+            original_init(instance, socket_path, token, identity, policy, budget)
 
         code = (
             "import os\n"
@@ -391,10 +393,10 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
         identities = []
         original_init = server.ExecutionGateway.__init__
 
-        def recording_init(instance, socket_path, token, identity, allowed_tools, budget):
+        def recording_init(instance, socket_path, token, identity, policy, budget):
             tokens.append(token)
             identities.append(identity)
-            original_init(instance, socket_path, token, identity, allowed_tools, budget)
+            original_init(instance, socket_path, token, identity, policy, budget)
 
         completed = subprocess.CompletedProcess(
             args=["python3"],
@@ -422,6 +424,7 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
                     issued_at=time.time(),
                     expires_at=time.time() + 60,
                 ),
+                ChallengePolicy.from_challenge(self.structured_challenge()),
             )
 
         self.assertTrue(result["execution_id"])

@@ -9,7 +9,7 @@ from evaluator import (HIDDEN_CASES, VISIBLE_CASES, STRUCTURED_HIDDEN_CASES,
                        STRUCTURED_VISIBLE_CASES, FIRST_LLM_HIDDEN_CASES,
                        FIRST_LLM_VISIBLE_CASES, evaluate, evaluate_structured,
                        evaluate_first_llm)
-from execution import ExecutionIdentity, ExecutionOrchestrator, ExecutionValidationError
+from execution import ChallengePolicy, ExecutionIdentity, ExecutionOrchestrator, ExecutionValidationError
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.getenv("CODEFORGE_DB", ROOT / "codeforge.db"))
@@ -141,6 +141,7 @@ def init_db():
     challenge_columns={row[1] for row in con.execute("PRAGMA table_info(challenges)").fetchall()}
     if "entry_point" not in challenge_columns: con.execute("ALTER TABLE challenges ADD COLUMN entry_point TEXT NOT NULL DEFAULT 'agent'")
     if "entry_signature" not in challenge_columns: con.execute("ALTER TABLE challenges ADD COLUMN entry_signature TEXT NOT NULL DEFAULT 'agent(user_request: str) -> dict'")
+    refresh_llm_capability_config(con)
     con.commit(); con.close()
 
 CHALLENGE_NAMES = [
@@ -149,6 +150,12 @@ CHALLENGE_NAMES = [
  ("single-agent-tool-use","Single-Agent Tool Use","Agent Architecture","medium",30,["agents","tools"]),("agent-planning","Agent Planning","Agent Architecture","medium",30,["planning"]),("react-agent","ReAct Agent","Agent Architecture","medium",35,["ReAct"]),("agent-memory","Agent Memory","Agent Architecture","medium",25,["memory"]),("long-term-memory","Long-Term Memory","Agent Architecture","hard",35,["persistence"]),("multi-agent-researcher","Multi-Agent Researcher","Multi-Agent Systems","hard",40,["multi-agent"]),("agent-supervisor","Agent Supervisor","Multi-Agent Systems","hard",40,["routing"]),("human-in-the-loop","Human-in-the-Loop","Multi-Agent Systems","medium",25,["approval"]),("agent-state-management","Agent State Management","Agent Architecture","medium",30,["state"]),("agent-timeout-recovery","Agent Timeout Recovery","Production Agent Engineering","medium",30,["recovery"]),
  ("agent-cost-optimization","Agent Cost Optimization","Production Agent Engineering","hard",35,["cost"]),("agent-latency-optimization","Agent Latency Optimization","Production Agent Engineering","hard",35,["latency"]),("llm-fallback","LLM Fallback","Production Agent Engineering","medium",25,["reliability"]),("rate-limit-handling","Rate Limit Handling","Production Agent Engineering","medium",25,["rate limits"]),("agent-observability","Agent Observability","Production Agent Engineering","medium",30,["tracing"]),("agent-evaluation-pipeline","Agent Evaluation Pipeline","Agent Evaluation","hard",40,["regression"]),("guardrail-implementation","Guardrail Implementation","AI Security","medium",30,["guardrails"]),("prompt-injection-defense","Prompt Injection Defense","AI Security","hard",35,["security"]),("data-leakage-prevention","Data Leakage Prevention","AI Security","hard",35,["privacy"]),("production-agent-system","Production Agent System","Production Agent Engineering","hard",60,["architecture","production"])
 ]
+LLM_ENABLED_CHALLENGES = frozenset({
+    "first-llm-call", "structured-output", "prompt-template",
+    "classification-agent", "tool-selection", "tool-arguments",
+    "sequential-tools", "parallel-tools", "tool-failure-handling",
+    "retry-logic",
+})
 REAL_DESCRIPTIONS = {
  "first-llm-call":"Call the configured model through the platform SDK and return a useful response without exposing provider credentials.",
  "structured-output":"Turn an unstructured customer request into validated JSON with the required fields and safe fallbacks.",
@@ -165,15 +172,48 @@ STARTER = '''from platform_sdk import llm\n\ndef agent(user_request: str) -> dic
 TOOLS = ["get_customer", "get_orders", "get_order", "create_ticket", "issue_refund", "send_email"]
 def seed():
     con=db(); existing=con.execute("SELECT COUNT(*) n FROM challenges").fetchone()["n"]
-    if existing: con.close(); return
+    if existing:
+        refresh_llm_capability_config(con)
+        con.commit(); con.close(); return
     for i,(slug,title,category,difficulty,minutes,skills) in enumerate(CHALLENGE_NAMES):
         executable=i<10
         description=REAL_DESCRIPTIONS.get(slug, f"Practice {title.lower()} in a realistic Agentic AI engineering environment.")
         visible=[{"name":"happy path","input":{"text":"customer needs help with an order"},"points":10},{"name":"valid response","input":{"text":"return a concise useful result"},"points":10}]
         hidden=[{"name":n,"input":{"text":n},"points":10} for n in ["missing data","malformed model response","tool failure","duplicate request","unauthorized request","timeout edge"]]
         eval_cfg={"functional":40,"tool_usage":15,"edge_cases":10,"security":15,"efficiency":10,"quality":10}
-        con.execute("""INSERT INTO challenges(slug,title,description,category,difficulty,estimated_time,skills,challenge_type,starter_code,language,visible_tests,hidden_tests,allowed_tools,allowed_datasets,llm_config,evaluation_config,constraints,hints,solution_explanation,executable) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(slug,title,description,category,difficulty,minutes,json.dumps(skills),"CODING" if executable else ("SECURITY" if category=="AI Security" else "EVALUATION"),STARTER,"python",json.dumps(visible),json.dumps(hidden),json.dumps(TOOLS if category in ["Tool Calling","Agent Architecture"] else []),json.dumps(["acme_customer_support"]),json.dumps({"provider":os.getenv("LLM_PROVIDER","mock"),"model":os.getenv("LLM_MODEL","mock-agent"),"max_tokens":MAX_TOKENS}),json.dumps(eval_cfg),json.dumps(["No network or secrets",f"Maximum {MAX_LLM_CALLS} LLM calls",f"Maximum {MAX_TOOL_CALLS} tool calls"]),json.dumps(["Keep the agent focused","Handle failures explicitly"]),"Use small composable functions and validate every external response.",executable))
+        con.execute("""INSERT INTO challenges(slug,title,description,category,difficulty,estimated_time,skills,challenge_type,starter_code,language,visible_tests,hidden_tests,allowed_tools,allowed_datasets,llm_config,evaluation_config,constraints,hints,solution_explanation,executable) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(slug,title,description,category,difficulty,minutes,json.dumps(skills),"CODING" if executable else ("SECURITY" if category=="AI Security" else "EVALUATION"),STARTER,"python",json.dumps(visible),json.dumps(hidden),json.dumps(TOOLS if category in ["Tool Calling","Agent Architecture"] else []),json.dumps(["acme_customer_support"]),json.dumps({"enabled":slug in LLM_ENABLED_CHALLENGES,"provider":os.getenv("LLM_PROVIDER","mock"),"model":os.getenv("LLM_MODEL","mock-agent"),"max_tokens":MAX_TOKENS}),json.dumps(eval_cfg),json.dumps(["No network or secrets",f"Maximum {MAX_LLM_CALLS} LLM calls",f"Maximum {MAX_TOOL_CALLS} tool calls"]),json.dumps(["Keep the agent focused","Handle failures explicitly"]),"Use small composable functions and validate every external response.",executable))
+    refresh_llm_capability_config(con)
     con.commit(); con.close()
+
+
+def refresh_llm_capability_config(con=None):
+    """Backfill missing LLM authorization without changing the schema.
+
+    Legacy databases have provider configuration but no authorization field.
+    The slug set is used only to migrate those legacy rows; once present, the
+    stored ``enabled`` value is authoritative. Existing configuration remains.
+    """
+    owns_connection = con is None
+    con = con or db()
+    try:
+        rows = con.execute("SELECT id, slug, llm_config FROM challenges").fetchall()
+        for row in rows:
+            try:
+                config = json.loads(row["llm_config"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(config, dict) or "enabled" in config:
+                continue
+            config["enabled"] = row["slug"] in LLM_ENABLED_CHALLENGES
+            con.execute(
+                "UPDATE challenges SET llm_config=? WHERE id=?",
+                (json.dumps(config), row["id"]),
+            )
+        if owns_connection:
+            con.commit()
+    finally:
+        if owns_connection:
+            con.close()
 
 def refresh_descriptions():
     con=db()
@@ -397,8 +437,8 @@ def redact_credentials(value, credentials):
 
 class ExecutionGateway:
     """Execution-scoped Unix-socket gateway. Provider keys never enter the sandbox."""
-    def __init__(self, socket_path, token, identity, allowed_tools, budget, clock=None):
-        self.socket_path=socket_path; self.token=token; self.identity=identity; self.allowed_tools=set(allowed_tools); self.budget=budget; self.clock=clock or time.time; self.llm_calls=0; self.token_usage=0; self.calls=[]; self.failed_tools=0; self.stop=False
+    def __init__(self, socket_path, token, identity, policy, budget, clock=None):
+        self.socket_path=socket_path; self.token=token; self.identity=identity; self.policy=policy; self.budget=budget; self.clock=clock or time.time; self.llm_calls=0; self.token_usage=0; self.calls=[]; self.failed_tools=0; self.stop=False
     def start(self):
         self.server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); self.server.bind(self.socket_path); self.server.listen(8); self.server.settimeout(.25); threading.Thread(target=self._listen,daemon=True).start()
     def _listen(self):
@@ -418,13 +458,14 @@ class ExecutionGateway:
             if req.get("token")!=self.token: raise PermissionError("invalid execution credential")
             if self.clock() >= self.identity.expires_at: raise PermissionError("execution credential expired")
             if req.get("op")=="llm":
+                if not self.policy.llm_enabled: raise PermissionError("llm is not allowed for this challenge")
                 with self.budget["lock"]:
                     if self.budget["llm_calls"]>=MAX_LLM_CALLS: self.budget["limit_hit"]="LLM_CALL_LIMIT_EXCEEDED"; raise RuntimeError("LLM_CALL_LIMIT_EXCEEDED")
                     self.budget["llm_calls"]+=1; self.llm_calls+=1
                 text=provider().generate(req.get("prompt",""),min(int(req.get("max_tokens",MAX_TOKENS)),MAX_TOKENS)); self.token_usage+=len(text.split()); response={"ok":True,"value":text}
             elif req.get("op")=="tool":
                 name=req.get("name"); args=req.get("arguments",{})
-                if name not in self.allowed_tools: raise PermissionError("tool is not allowed for this challenge")
+                if name not in self.policy.allowed_tools: raise PermissionError("tool is not allowed for this challenge")
                 with self.budget["lock"]:
                     if self.budget["tool_calls"]>=MAX_TOOL_CALLS: self.budget["limit_hit"]="TOOL_CALL_LIMIT_EXCEEDED"; raise RuntimeError("TOOL_CALL_LIMIT_EXCEEDED")
                     self.budget["tool_calls"]+=1
@@ -463,12 +504,12 @@ rag=RAG()
 '''
 
 class RealRunner:
-    def execute(self, code, challenge, identity):
+    def execute(self, code, challenge, identity, policy):
         started=time.time(); deadline=min(identity.expires_at, started+MAX_SECONDS); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=visible_cases if mode!="submit" else visible_cases+hidden_cases; results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
         case_tokens=[]
         for case in cases:
             token=secrets.token_urlsafe(24); case_tokens.append(token)
-            result=self._case(code,challenge,case,budget,deadline,identity,token); results.append(result); statuses.append(result["status"])
+            result=self._case(code,challenge,case,budget,deadline,identity,policy,token); results.append(result); statuses.append(result["status"])
         evaluator=evaluate_structured if structured else evaluate_first_llm if first_llm else evaluate; evaluation=evaluator(results,mode=="submit",budget["llm_calls"],budget["tool_calls"],round((time.time()-started),2),MAX_LLM_CALLS,MAX_TOOL_CALLS,MAX_SECONDS,bool(budget["limit_hit"])); status="TIMEOUT" if "TIMEOUT" in statuses else ("FAILED" if "FAILED" in statuses else "COMPLETED")
         public_count=len(visible_cases)
         feedback="Your agent is not implemented." if any(x.get("error")=="NOT_IMPLEMENTED" for x in results) else ("Required function not found. Define agent(user_request: str) -> dict." if any(x.get("error")=="MISSING_ENTRY_POINT" for x in results) else ("Execution completed." if status=="COMPLETED" else "Some test executions failed."))
@@ -483,9 +524,9 @@ class RealRunner:
             elif item.get("error")=="MISSING_ENTRY_POINT": diagnostics.append({"title":"Required function not found","message":f"Your solution must define {challenge['entry_signature']}.","hint":"Restore the function from starter.py."})
             elif message: diagnostics.append({"title":"Runtime error","message":message.splitlines()[0][:240],"hint":"Check the failing line and the relevant SDK documentation."})
         return redact_credentials({"execution_id":execution_id,"status":status,"duration_ms":round((time.time()-started)*1000),"llm_calls":budget["llm_calls"],"tool_calls":budget["tool_calls"],"token_usage":sum(x["token_usage"] for x in results),"tests_passed":evaluation["tests_passed"],"tests_total":evaluation["tests_total"],"score":evaluation["score"],"breakdown":evaluation["breakdown"],"test_results":evaluation["tests"][:public_count],"feedback":feedback,"diagnostics":diagnostics,"console":{"stdout":stdout,"stderr":stderr},"output":console_text[:MAX_OUTPUT]}, case_tokens)
-    def _case(self,code,challenge,case,budget,deadline,identity,token):
+    def _case(self,code,challenge,case,budget,deadline,identity,policy,token):
         if time.time()>=deadline: return {"status":"TIMEOUT","output":None,"raw":"TIMEOUT","stdout":"","stderr":"Execution timed out.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0}
-        work=Path(tempfile.mkdtemp(prefix="codeforge-")); gateway_dir=Path(tempfile.mkdtemp(prefix="codeforge-gateway-")); sock=gateway_dir/"gateway.sock"; gateway=ExecutionGateway(str(sock),token,identity,json.loads(challenge["allowed_tools"]),budget); gateway.start(); sdk=work/"platform_sdk"; sdk.mkdir(); (sdk/"__init__.py").write_text(SDK_GATEWAY_CODE); (work/"candidate.py").write_text(code)
+        work=Path(tempfile.mkdtemp(prefix="codeforge-")); gateway_dir=Path(tempfile.mkdtemp(prefix="codeforge-gateway-")); sock=gateway_dir/"gateway.sock"; gateway=ExecutionGateway(str(sock),token,identity,policy,budget); gateway.start(); sdk=work/"platform_sdk"; sdk.mkdir(); (sdk/"__init__.py").write_text(SDK_GATEWAY_CODE); (work/"candidate.py").write_text(code)
         entry_point=challenge["entry_point"] or "agent"; entry_signature=challenge["entry_signature"] or f"{entry_point}(user_request: str) -> dict"; harness=f'import candidate, json, os, sys\nentry=getattr(candidate, {entry_point!r}, None)\nif not callable(entry):\n    print("CONTRACT_ERROR: submission must define {entry_signature}", file=sys.stderr)\n    raise SystemExit(2)\ntry:\n    result=entry(os.environ["CF_INPUT"])\n    print("RESULT_JSON:"+json.dumps(result))\nexcept Exception as exc:\n    print("CANDIDATE_ERROR: "+str(exc)[:500], file=sys.stderr)\n    raise SystemExit(1)\n'; env={"PATH":"/usr/bin:/bin","PYTHONPATH":str(work),"CF_INPUT":case["input"],"CODEFORGE_GATEWAY_SOCKET":str(sock),"CODEFORGE_EXECUTION_TOKEN":token}; docker=shutil.which("docker"); cmd=["python3","-c",harness]
         if docker: cmd=[docker,"run","--rm","--network=none","--cpus=0.5","--memory=512m","--pids-limit=64","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=32m","-v",f"{work}:/workspace:rw","-v",f"{gateway_dir}:/run/codeforge:rw",DOCKER_IMAGE,"-c",harness]; env={"PATH":"/usr/local/bin:/usr/bin:/bin","CF_INPUT":case["input"],"CODEFORGE_GATEWAY_SOCKET":"/run/codeforge/gateway.sock","CODEFORGE_EXECUTION_TOKEN":token}
         error=None
