@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import server
+from execution import ChallengePolicy
 
 
 class ExecutionCharacterizationTests(unittest.TestCase):
@@ -73,6 +74,10 @@ class ExecutionCharacterizationTests(unittest.TestCase):
             expires_at=issued_at + 60,
         )
 
+    @staticmethod
+    def _policy(challenge):
+        return ChallengePolicy.from_challenge(challenge)
+
     def _request(self, path, body=None):
         request = Request(
             self.base + path,
@@ -97,7 +102,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
     def test_run_mode_uses_public_cases_only(self):
         challenge = self._challenge("structured-output")
         visible_tests = json.loads(challenge["visible_tests"])
-        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "run"))
+        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "run"), self._policy(challenge))
 
         self.assertEqual(result["status"], "COMPLETED")
         self.assertEqual(result["tests_total"], len(visible_tests))
@@ -111,7 +116,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
         challenge = self._challenge("structured-output")
         visible_tests = json.loads(challenge["visible_tests"])
         hidden_tests = json.loads(challenge["hidden_tests"])
-        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "submit"))
+        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "submit"), self._policy(challenge))
 
         self.assertEqual(result["status"], "COMPLETED")
         self.assertEqual(result["tests_total"], len(visible_tests) + len(hidden_tests))
@@ -126,7 +131,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
         challenge = self._challenge("structured-output")
         visible_tests = json.loads(challenge["visible_tests"])
         hidden_tests = json.loads(challenge["hidden_tests"])
-        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "submit"))
+        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "submit"), self._policy(challenge))
 
         public_names = {test["name"] for test in visible_tests}
         hidden_names = {test["name"] for test in hidden_tests}
@@ -139,7 +144,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
 
     def test_execution_result_public_contract(self):
         challenge = self._challenge("structured-output")
-        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "run"))
+        result = server.Runner().execute(self._candidate(), challenge, self._identity(challenge, "run"), self._policy(challenge))
         expected_fields = {
             "execution_id",
             "status",
@@ -185,7 +190,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
             "def agent(user_request: str) -> dict:\n"
             "    raise RuntimeError('candidate failure')\n"
         )
-        result = server.Runner().execute(code, challenge, self._identity(challenge, "run"))
+        result = server.Runner().execute(code, challenge, self._identity(challenge, "run"), self._policy(challenge))
 
         self.assertEqual(result["status"], "FAILED")
         self.assertIsInstance(result["feedback"], str)
@@ -203,6 +208,7 @@ class ExecutionCharacterizationTests(unittest.TestCase):
                 "def agent(user_request: str) -> dict:\n    while True: pass\n",
                 challenge,
                 self._identity(challenge, "run"),
+                self._policy(challenge),
             )
         finally:
             server.MAX_SECONDS = old_max_seconds

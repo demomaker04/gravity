@@ -10,6 +10,7 @@ import secrets
 import time
 
 from .identity import ExecutionIdentity
+from .policy import ChallengePolicy
 
 
 class ExecutionValidationError(Exception):
@@ -76,8 +77,9 @@ class ExecutionOrchestrator:
             issued_at=issued_at,
             expires_at=issued_at + execution_lifetime,
         )
+        policy = ChallengePolicy.from_challenge(challenge)
 
-        result = runner.execute(code, challenge, identity)
+        result = runner.execute(code, challenge, identity, policy)
         self._persist_execution(
             db_factory=db_factory,
             clock=clock,
