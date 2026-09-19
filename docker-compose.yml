@@ -1,10 +1,41 @@
 services:
-  app:
-    build: .
-    ports: ["8000:8000"]
+  db:
+    image: postgres:16-alpine
     environment:
-      CODEFORGE_DB: /data/codeforge.db
-      LLM_PROVIDER: mock
-    volumes: ["codeforge_data:/data"]
+      POSTGRES_DB: codeforge
+      POSTGRES_USER: codeforge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codeforge"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      target: prod
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://codeforge:${POSTGRES_PASSWORD:-devpassword}@db:5432/codeforge
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      COOKIE_SECURE: "false"
+      FRONTEND_ORIGIN: http://localhost:5173
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      target: prod
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
 volumes:
-  codeforge_data:
+  postgres_data:

@@ -1,0 +1,12 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ExecutionIdentity:
+    execution_id: str
+    user_id: int
+    challenge_id: int
+    challenge_slug: str
+    mode: str
+    issued_at: float
+    expires_at: float

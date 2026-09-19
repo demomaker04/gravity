@@ -1,75 +1,188 @@
-# CodeForge — Agentic AI Engineering Practice MVP
+# CodeForge — Agentic AI Engineering Practice
 
-An executable, provider-agnostic practice environment for agent builders. The repository started as a static dashboard prototype; the MVP now adds a Python API, SQLite persistence, authenticated users, challenge seeding, a Docker-first sandbox adapter, controlled mock LLM/tools, deterministic execution telemetry, scoring, and submission history.
+A full-stack practice environment for AI engineers. Build and evaluate real agent systems involving LLMs, tool calling, RAG, and production AI patterns.
 
-## Run locally
+## Stack
+
+- **Backend** — FastAPI, SQLAlchemy (async), PostgreSQL, Alembic
+- **Frontend** — React 18, TypeScript, Vite
+- **Execution** — Docker sandbox (network-isolated), Unix socket gateway, controlled LLM/tool access
+- **Dev** — Everything runs via Docker Compose with hot reload
+
+---
+
+## Running locally (dev)
+
+### Prerequisites
+
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running
+
+### 1. Clone and configure
 
 ```bash
-cd /Users/rounakranjan/leetcode
-python3 server.py
+git clone <your-repo-url>
+cd codeforge
+cp .env.example .env
 ```
 
-Open http://127.0.0.1:8000. The server creates `codeforge.db` and seeds all 40 challenges automatically. The first 10 are executable. Use **Create account** in the top-right navigation; authentication uses an HttpOnly `cf_session` cookie. Signup immediately establishes the session.
+### 2. Start everything
 
 ```bash
-curl -c /tmp/codeforge-cookie -X POST http://127.0.0.1:8000/api/auth/signup \\
-  -H 'Content-Type: application/json' \\
-  -d '{"email":"you@example.com","password":"dev-password"}'
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
-Challenge #5, **Tool Selection Agent**, is the first real evaluator. Candidate code must define `agent(user_request)` and can use `from platform_sdk import llm, tools`. `Run` evaluates five visible cases; `Submit` evaluates those plus twelve server-side hidden cases. The browser receives only visible test names/results and aggregate score/metrics.
+This starts three containers:
 
-The Challenge #5 editor starts with an intentionally incomplete scaffold. The trusted reference implementation is kept server-side for evaluator validation only; it is not part of the challenge API, frontend bundle, or sandbox workspace. Leaving the scaffold unchanged produces a low score and the candidate-facing message `Your agent is not implemented.`
+| Service | URL | Notes |
+|---|---|---|
+| Frontend | http://localhost:5173 | React + Vite with HMR |
+| Backend API | http://localhost:8000 | FastAPI with auto-reload |
+| PostgreSQL | localhost:5432 | Persisted via Docker volume |
 
-Challenge #6, **Structured Output**, uses the same explicit entry point: `agent(user_request: str) -> dict`. Its five visible and five hidden cases evaluate `category`, `priority`, and `summary`. Candidate `print()` calls are captured as console output; only the returned dictionary is evaluated.
+The database schema is created and all 40 challenges are seeded automatically on first boot.
 
-The challenge workspace is a three-panel developer view: problem and contract on the left, Monaco Python editing in the center when the CDN is available (with an offline textarea fallback), and execution results on the right. Run output includes separate `stdout` and `stderr` sections, while candidate-facing runtime errors omit host/container paths and infrastructure tracebacks.
+### 3. Create an account
 
-Executable challenges define `entry_point`, `entry_signature`, and `starter_code` in the challenge record. The first ten challenges each have a distinct `starter.py`; the runner reads the declared entry point, and the browser loads/reset/persists that challenge's starter rather than applying a generic template.
+Open http://localhost:5173, click **Create account**, and sign up. The session is stored in an HttpOnly cookie.
 
-The runner uses an execution-scoped Unix-socket gateway. Provider credentials remain in the backend; the candidate receives only a short-lived execution credential. The gateway enforces provider choice, tool allowlists, LLM/tool call budgets, and records telemetry. When Docker is installed, build the sandbox image and the runner automatically uses a network-disabled container:
+Or via curl:
 
 ```bash
-docker build -f Dockerfile.sandbox -t codeforge-sandbox:latest .
+curl -c /tmp/cf-cookie -X POST http://localhost:8000/api/auth/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"devpassword"}'
+```
+
+---
+
+## Hot reload
+
+| What you edit | Effect |
+|---|---|
+| Any file in `backend/` | Uvicorn reloads automatically |
+| Any file in `frontend/src/` | Vite HMR updates the browser instantly |
+| `docker-compose*.yml` or `Dockerfile` | Re-run `docker compose ... up --build` |
+
+---
+
+## Environment variables
+
+Copy `.env.example` to `.env` and adjust as needed:
+
+```bash
+POSTGRES_PASSWORD=devpassword   # Postgres password
+LLM_PROVIDER=mock               # mock | huggingface
+LLM_MODEL=mock-agent            # model name for HuggingFace
+HF_TOKEN=                       # required if LLM_PROVIDER=huggingface
+COOKIE_SECURE=false             # set to true behind HTTPS
+FRONTEND_ORIGIN=http://localhost:5173
+```
+
+The default `mock` provider is deterministic and requires no API key — everything works out of the box.
+
+To use a real Hugging Face model:
+
+```bash
+LLM_PROVIDER=huggingface
+LLM_MODEL=HuggingFaceH4/zephyr-7b-beta
+HF_TOKEN=hf_your_token_here
+```
+
+---
+
+## Running in production
+
+```bash
 docker compose up --build
 ```
 
-The Docker path is the intended security boundary. Do not treat the local fallback as production-grade isolation.
+This builds optimised images (multi-stage) and serves the React app via nginx on port 80. nginx proxies `/api` requests to the backend.
 
-## Architecture
+| Service | Port |
+|---|---|
+| App (nginx + React) | http://localhost:80 |
+| Backend API (internal) | port 8000 (not exposed externally) |
+| PostgreSQL (internal) | not exposed externally |
 
-```text
-Browser
-  ↓ JSON API + bearer session
-Python API ─── SQLite (users, challenges, submissions, executions, progress)
-  ↓ execution request
-Execution runner ─── Docker sandbox (network=none, cpu/memory/pids/time limits)
-  ↓ candidate SDK
-Controlled LLM gateway / provider abstraction   Mock tools + datasets
-  ↓
-Trusted evaluator → visible + hidden tests → score + telemetry → submission history
+For a real deployment, point `DATABASE_URL` at a managed Postgres instance (Supabase, Neon, RDS) and set `COOKIE_SECURE=true` behind HTTPS.
+
+---
+
+## Project structure
+
+```
+codeforge/
+├── backend/
+│   ├── app/
+│   │   ├── main.py          # FastAPI app + lifespan
+│   │   ├── config.py        # Settings (pydantic-settings)
+│   │   ├── database.py      # SQLAlchemy async engine
+│   │   ├── models/          # ORM models
+│   │   ├── schemas/         # Pydantic request/response schemas
+│   │   ├── routers/         # Route handlers (auth, challenges, executions, submissions, progress)
+│   │   ├── services/        # Business logic (auth, execution)
+│   │   ├── evaluator/       # Trusted server-side evaluator
+│   │   ├── execution/       # Execution identity
+│   │   ├── llm.py           # LLM provider abstraction (mock / HuggingFace)
+│   │   └── seed.py          # Challenge seeding
+│   ├── migrations/          # Alembic migrations
+│   ├── Dockerfile
+│   └── pyproject.toml
+│
+├── frontend/
+│   ├── src/
+│   │   ├── api/             # Typed fetch wrappers
+│   │   ├── features/        # Auth, Dashboard, Challenges, Editor, Progress
+│   │   ├── components/      # Layout, ProtectedRoute
+│   │   ├── hooks/           # useAuth
+│   │   └── types/           # Shared TypeScript types
+│   ├── Dockerfile
+│   ├── nginx.conf
+│   └── vite.config.ts
+│
+├── docker-compose.yml       # Production-like
+├── docker-compose.dev.yml   # Dev overrides (hot reload, exposed ports)
+└── .env.example
 ```
 
-`LLM_PROVIDER` and `LLM_MODEL` are configuration points. The default mock provider is deterministic and requires no secret. For a real Hugging Face call, copy `.env.example`, set `LLM_PROVIDER=huggingface`, `LLM_MODEL=HuggingFaceH4/zephyr-7b-beta`, and set `HF_TOKEN` in the shell/environment running the backend. The token is never placed in the sandbox environment.
+---
 
-## API
+## API routes
 
-`GET /api/challenges`, `GET /api/challenges/{slug}`, `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/executions` with `{slug, code, mode: run|submit}`, `GET /api/executions/{id}`, `GET /api/submissions/{id}`, `POST /api/submissions`, `GET /api/submissions`, and `GET /api/progress`.
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/auth/signup` | — | Create account |
+| POST | `/api/auth/login` | — | Sign in |
+| POST | `/api/auth/logout` | ✓ | Sign out |
+| GET | `/api/auth/me` | — | Current user |
+| GET | `/api/challenges` | — | List all challenges |
+| GET | `/api/challenges/{slug}` | — | Get challenge detail |
+| POST | `/api/executions` | ✓ | Run or submit code |
+| GET | `/api/executions/{id}` | ✓ | Get execution result |
+| POST | `/api/submissions` | ✓ | Save a submission |
+| GET | `/api/submissions` | ✓ | List submissions |
+| GET | `/api/progress` | ✓ | Get progress + skill matrix |
 
-The browser sends credentialed requests with `credentials: include`. User-specific APIs derive ownership from the server-side session; frontend-provided user IDs are not trusted. If serving the frontend from another origin, set `FRONTEND_ORIGIN` to that exact origin (never `*`) and keep `COOKIE_SECURE=0` only for plain-HTTP local development. Set `COOKIE_SECURE=1` behind HTTPS in production.
+Interactive API docs available at http://localhost:8000/docs when running locally.
 
-Hidden tests live only in the database and are removed by `public_challenge()` before responses. Candidate SDK access is limited to `llm`, the allowed mock tool surface, and `rag.search`.
+---
 
-## Extending
+## Database migrations
 
-Add a challenge tuple to `CHALLENGE_NAMES`, then replace its generated starter/tests with a trusted evaluator definition. Add tools inside `SDK_CODE` and include only their names in a challenge's `allowed_tools`. For production, split `server.py` into API, queue, gateway, sandbox, evaluator, and repository services and use PostgreSQL.
-
-## Verification
+Alembic is configured for schema migrations. After changing a model:
 
 ```bash
-node --check app.js
-python3 -m py_compile server.py
-python3 -m unittest -v test_mvp.py test_auth.py
+# Generate a migration
+docker compose exec backend alembic revision --autogenerate -m "describe your change"
+
+# Apply migrations
+docker compose exec backend alembic upgrade head
 ```
 
-The environment used to build this MVP does not have Docker or an LLM credential installed, so Docker isolation and a provider-backed Hugging Face call require the setup above. The default local mock provider is real executable SDK behavior and has been used to exercise the end-to-end request → gateway → tools/LLM → hidden evaluation → score → submission path. The local subprocess fallback is for development only; do not expose it to untrusted users.
+---
+
+## Sandbox security
+
+When Docker is available, candidate code runs in a network-isolated container with CPU, memory, PID, and time limits. Provider credentials never enter the sandbox — access goes through a Unix socket gateway scoped to the execution lifetime.
+
+The local subprocess fallback (when Docker is not installed) is for development only.
