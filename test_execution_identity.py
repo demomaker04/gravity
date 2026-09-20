@@ -277,7 +277,10 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
         with patch.object(server, "provider", return_value=self.provider):
             response = self.gateway_request(self.socket_path, request)
 
-        self.assertEqual(response["ok"], True)
+        self.assertEqual(response["ok"], False)
+        self.assertIn("unknown", response["error"])
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.budget["llm_calls"], 0)
         self.assertEqual(self.gateway.identity, self.identity)
 
     def test_orchestrator_redacts_token_from_result_and_persistence(self):

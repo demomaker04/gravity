@@ -103,7 +103,7 @@ def agent(request):
     def test_first_llm_contract(self):
         con=server.db(); challenge=con.execute("SELECT * FROM challenges WHERE slug='first-llm-call'").fetchone(); con.close()
         self.assertIn("def agent(user_request: str) -> dict",challenge["starter_code"])
-        code='from platform_sdk import llm\ndef agent(user_request):\n    response=llm.generate(user_request)\n    print(response)\n    return {"response":response}'
+        code='from platform_sdk import llm\ndef agent(user_request):\n    if not user_request.strip():\n        return {"response":"No request provided."}\n    response=llm.generate(user_request)\n    print(response)\n    return {"response":response}'
         result=server.Runner().execute(code,challenge,identity_for(challenge,"submit"),policy_for(challenge))
         self.assertEqual(result["tests_passed"],result["tests_total"])
 
