@@ -23,6 +23,8 @@ MAX_OUTPUT = int(os.getenv("MAX_OUTPUT_SIZE", "12000"))
 MAX_LLM_CALLS = int(os.getenv("MAX_LLM_CALLS", "10"))
 MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "20"))
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "800"))
+MAX_LLM_PROMPT_CHARS = 32_000
+MAX_RPC_FRAME_BYTES = 64 * 1024
 DOCKER_IMAGE = os.getenv("SANDBOX_IMAGE", "codeforge-sandbox:latest")
 
 CATEGORIES = ["LLM Fundamentals", "Tool Calling", "RAG", "Agent Architecture", "Multi-Agent Systems", "Agent Evaluation", "Production Agent Engineering", "AI Security"]
@@ -451,7 +453,9 @@ class ExecutionGateway:
         try:
             raw=b""
             while not raw.endswith(b"\n"):
-                chunk=conn.recv(65536)
+                if len(raw) >= MAX_RPC_FRAME_BYTES:
+                    raise ValueError("gateway request frame too large")
+                chunk=conn.recv(min(65536, MAX_RPC_FRAME_BYTES - len(raw)))
                 if not chunk: break
                 raw+=chunk
             req=json.loads(raw.decode())
@@ -459,10 +463,11 @@ class ExecutionGateway:
             if self.clock() >= self.identity.expires_at: raise PermissionError("execution credential expired")
             if req.get("op")=="llm":
                 if not self.policy.llm_enabled: raise PermissionError("llm is not allowed for this challenge")
+                prompt, max_tokens = validate_llm_request(req)
                 with self.budget["lock"]:
                     if self.budget["llm_calls"]>=MAX_LLM_CALLS: self.budget["limit_hit"]="LLM_CALL_LIMIT_EXCEEDED"; raise RuntimeError("LLM_CALL_LIMIT_EXCEEDED")
                     self.budget["llm_calls"]+=1; self.llm_calls+=1
-                text=provider().generate(req.get("prompt",""),min(int(req.get("max_tokens",MAX_TOKENS)),MAX_TOKENS)); self.token_usage+=len(text.split()); response={"ok":True,"value":text}
+                text=provider().generate(prompt,max_tokens); self.token_usage+=len(text.split()); response={"ok":True,"value":text}
             elif req.get("op")=="tool":
                 name=req.get("name"); args=req.get("arguments",{})
                 if name not in self.policy.allowed_tools: raise PermissionError("tool is not allowed for this challenge")
@@ -478,6 +483,30 @@ class ExecutionGateway:
         self.stop=True
         try: self.server.close()
         except Exception: pass
+
+
+LLM_REQUEST_FIELDS = frozenset({"op", "token", "prompt", "max_tokens"})
+
+
+def validate_llm_request(req):
+    unknown = sorted(set(req) - LLM_REQUEST_FIELDS)
+    if unknown:
+        raise ValueError("unknown llm request field(s): " + ", ".join(unknown))
+    if "prompt" not in req:
+        raise ValueError("prompt is required")
+    prompt = req["prompt"]
+    if not isinstance(prompt, str):
+        raise ValueError("prompt must be a string")
+    if not prompt.strip():
+        raise ValueError("prompt must not be empty")
+    if len(prompt) > MAX_LLM_PROMPT_CHARS:
+        raise ValueError("prompt exceeds maximum length")
+    max_tokens = req.get("max_tokens", MAX_TOKENS)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError("max_tokens must be a positive integer")
+    if max_tokens > MAX_TOKENS:
+        raise ValueError("max_tokens exceeds maximum")
+    return prompt, max_tokens
 
 SDK_GATEWAY_CODE='''import json, os, socket
 def _rpc(payload):
