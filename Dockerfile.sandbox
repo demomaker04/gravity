@@ -1,5 +1,6 @@
 FROM python:3.12-slim
-RUN useradd --create-home --uid 10001 runner
+RUN groupadd --gid 10001 runner \
+    && useradd --create-home --uid 10001 --gid 10001 runner
 USER runner
 WORKDIR /workspace
 ENTRYPOINT ["python"]
