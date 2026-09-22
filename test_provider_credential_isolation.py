@@ -197,6 +197,22 @@ def agent(user_request):
     def test_docker_command_contains_no_provider_credentials(self):
         captured = {}
 
+        class FakeRuntime:
+            def __init__(self, *args, **kwargs):
+                self.docker = "/usr/local/bin/docker"
+            def start(self):
+                return None
+            def start_case(self, *args):
+                return "agentdojo-test-network", "agentdojo-test-sidecar"
+            def stats(self):
+                return {"llm_calls": 0, "tool_calls": 0, "limit_hit": None}
+            def close_case(self, *args):
+                return None
+            def remove_container(self, *args):
+                return None
+            def close(self):
+                return None
+
         def fake_run(command, **kwargs):
             captured["command"] = command
             captured["env"] = kwargs["env"]
@@ -204,6 +220,7 @@ def agent(user_request):
 
         with patch.dict(os.environ, PROVIDER_SECRETS, clear=False), \
              patch.object(server.shutil, "which", return_value="/usr/local/bin/docker"), \
+             patch.object(server, "DockerNetworkRuntime", FakeRuntime), \
              patch.object(server.subprocess, "run", side_effect=fake_run):
             result = server.RealRunner().execute(
                 "def agent(user_request): return {'category':'general','priority':'medium','summary':'ok'}",

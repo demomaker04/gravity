@@ -48,6 +48,28 @@ class DockerSandboxSecurityTests(unittest.TestCase):
     def invoke_docker(self, fake_run=None, code=None):
         captured = {}
 
+        class FakeRuntime:
+            def __init__(self, *args, **kwargs):
+                self.docker = "/usr/bin/docker"
+
+            def start(self):
+                return None
+
+            def start_case(self, *args):
+                return "agentdojo-test-network", "agentdojo-test-sidecar"
+
+            def stats(self):
+                return {"llm_calls": 0, "tool_calls": 0, "limit_hit": None}
+
+            def close_case(self, *args):
+                return None
+
+            def remove_container(self, *args):
+                return None
+
+            def close(self):
+                return None
+
         def fake_gateway_start(gateway):
             # The command-construction tests do not need a live AF_UNIX
             # listener.  Create the socket-path entry so mount assertions
@@ -67,7 +89,7 @@ class DockerSandboxSecurityTests(unittest.TestCase):
             )
 
         with patch.object(server.shutil, "which", return_value="/usr/bin/docker"), \
-             patch.object(server.ExecutionGateway, "start", autospec=True, side_effect=fake_gateway_start), \
+             patch.object(server, "DockerNetworkRuntime", FakeRuntime), \
              patch.object(server.subprocess, "run", side_effect=record_run):
             result = server.RealRunner().execute(
                 code or self.candidate(),
@@ -111,7 +133,7 @@ class DockerSandboxSecurityTests(unittest.TestCase):
 
         for expected in (
             "--rm",
-            "--network=none",
+            "--network",
             "--cpus=0.5",
             "--memory=512m",
             "--pids-limit=64",
@@ -157,12 +179,11 @@ class DockerSandboxSecurityTests(unittest.TestCase):
         # This deliberately distinguishes Docker's -e/--env arguments from
         # env= passed to subprocess.run for the Docker CLI itself.
         self.assertIn("CF_INPUT", container_env)
-        self.assertIn("CODEFORGE_GATEWAY_SOCKET", container_env)
+        self.assertIn("AGENTDOJO_SIDECAR_HOST", container_env)
         self.assertIn("CODEFORGE_EXECUTION_TOKEN", container_env)
-        self.assertEqual(container_env["CODEFORGE_GATEWAY_SOCKET"], "/run/codeforge/gateway.sock")
+        self.assertEqual(container_env["AGENTDOJO_SIDECAR_HOST"], "sidecar")
         self.assertEqual(container_env["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertIn("CF_INPUT", cli_env)
-        self.assertIn("CODEFORGE_GATEWAY_SOCKET", cli_env)
         self.assertIn("CODEFORGE_EXECUTION_TOKEN", cli_env)
 
     def test_cf_input_is_one_argument_with_shell_metacharacters(self):
@@ -215,42 +236,21 @@ class DockerSandboxSecurityTests(unittest.TestCase):
         self.assertTrue(observed["sdk"])
         self.assertTrue(observed["sdk_init"])
 
-    def test_gateway_mount_is_currently_entire_directory_rw(self):
-        observed = {}
-
-        def inspect_run(command, **kwargs):
-            gateway_mount = self.mount(command, "/run/codeforge")
-            source = Path(gateway_mount.split(":", 1)[0])
-            observed["mount"] = gateway_mount
-            observed["socket"] = (source / "gateway.sock").exists()
-            return subprocess.CompletedProcess(
-                command,
-                0,
-                'RESULT_JSON:{"category":"general","priority":"medium","summary":"ok"}\n',
-                "",
-            )
-
-        self.invoke_docker(fake_run=inspect_run)
-        gateway_mount = observed["mount"]
-        self.assertIsNotNone(gateway_mount)
-        self.assertTrue(gateway_mount.endswith(":/run/codeforge:rw"))
-        self.assertTrue(observed["socket"])
+    def test_gateway_socket_mount_is_not_required_by_tcp_transport(self):
+        command = self.invoke_docker()["command"]
+        self.assertIsNone(self.mount(command, "/run/codeforge"))
+        self.assertNotIn("gateway.sock", " ".join(command))
 
     def test_host_temp_directories_are_restrictive(self):
         captured_modes = {}
 
         def inspect_run(command, **kwargs):
             workspace = Path(kwargs["cwd"])
-            gateway_mount = self.mount(command, "/run/codeforge")
-            gateway = Path(gateway_mount.split(":", 1)[0])
             captured_modes["workspace"] = workspace.stat().st_mode & 0o777
-            captured_modes["gateway"] = gateway.stat().st_mode & 0o777
             captured_modes["candidate"] = (workspace / "candidate.py").exists()
             captured_modes["candidate_mode"] = (workspace / "candidate.py").stat().st_mode & 0o777
             captured_modes["sdk"] = (workspace / "platform_sdk").stat().st_mode & 0o777
             captured_modes["sdk_init"] = (workspace / "platform_sdk" / "__init__.py").stat().st_mode & 0o777
-            captured_modes["socket"] = (gateway / "gateway.sock").exists()
-            captured_modes["socket_mode"] = (gateway / "gateway.sock").stat().st_mode & 0o777
             return subprocess.CompletedProcess(
                 command,
                 0,
@@ -260,7 +260,6 @@ class DockerSandboxSecurityTests(unittest.TestCase):
 
         self.invoke_docker(fake_run=inspect_run)
         self.assertEqual(captured_modes["workspace"], 0o711)
-        self.assertEqual(captured_modes["gateway"], 0o711)
 
         # File modes depend on the host umask; directory traversal is the
         # invariant that must be validated with a real UID 10001 container.
@@ -268,8 +267,6 @@ class DockerSandboxSecurityTests(unittest.TestCase):
         self.assertEqual(captured_modes["candidate_mode"], 0o644)
         self.assertEqual(captured_modes["sdk"], 0o755)
         self.assertEqual(captured_modes["sdk_init"], 0o644)
-        self.assertTrue(captured_modes["socket"])
-        self.assertEqual(captured_modes["socket_mode"], 0o622)
 
 
 class DockerSandboxIntegrationTests(unittest.TestCase):
