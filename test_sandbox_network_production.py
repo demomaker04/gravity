@@ -6,6 +6,7 @@ harness.  They are opt-in because they create real Docker services.
 
 import json
 import os
+import re
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,13 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
     @staticmethod
     def _safe_failure_summary(result):
         """Select diagnostic fields without exposing candidate/trust data."""
+        stderr = ((result.get("console") or {}).get("stderr") or "")
+        missing_modules = sorted(
+            set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", stderr))
+        )
+        exception_types = sorted(
+            set(re.findall(r"\b(ModuleNotFoundError|ImportError|RuntimeError)\b", stderr))
+        )
         return {
             "execution_id": result.get("execution_id"),
             "status": result.get("status"),
@@ -33,6 +41,8 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
             "score": result.get("score"),
             "breakdown": result.get("breakdown"),
             "feedback": result.get("feedback"),
+            "missing_modules": missing_modules,
+            "exception_types": exception_types,
             "diagnostics": [
                 {"title": item.get("title"), "hint": item.get("hint")}
                 for item in (result.get("diagnostics") or [])
