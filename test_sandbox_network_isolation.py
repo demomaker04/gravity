@@ -221,6 +221,208 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
         self.assertEqual(candidate["HostConfig"]["NetworkMode"], self.net_a)
         self.assertEqual(candidate["NetworkSettings"]["Ports"], {})
 
+    def test_isolated_internal_network_preserves_sidecar_and_blocks_host(self):
+        """Characterize Docker's isolated internal bridge mode on Linux."""
+        suffix = f"{os.getpid()}-{time.time_ns()}"
+        isolated = f"agentdojo-phase2-isolated-{suffix}"
+        create = self.fx.run(
+            [
+                "network",
+                "create",
+                "--driver",
+                "bridge",
+                "--internal",
+                "--opt",
+                "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                isolated,
+            ],
+            check=False,
+        )
+        if create.returncode:
+            self.fail(
+                "Docker daemon does not support gateway_mode_ipv4=isolated; "
+                f"no fallback was attempted: {create.stderr.strip()}"
+            )
+        self.fx.networks.append(isolated)
+
+        network = json.loads(self.fx.run(["network", "inspect", isolated]).stdout)[0]
+        ipam = network.get("IPAM", {})
+        ipam_config = ipam.get("Config") or []
+        options = network.get("Options") or {}
+        self.assertEqual(network["Driver"], "bridge")
+        self.assertTrue(network["Internal"])
+        self.assertEqual(
+            options.get("com.docker.network.bridge.gateway_mode_ipv4"),
+            "isolated",
+            network,
+        )
+
+        hardened = [
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user",
+            "10001:10001",
+            "--pids-limit",
+            "64",
+            "--memory",
+            "256m",
+            "--cpus",
+            "0.5",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=16m",
+        ]
+        sidecar = self.fx.container(
+            f"agentdojo-phase2-isolated-sidecar-{suffix}",
+            isolated,
+            "-c",
+            "import http.server; "
+            "http.server.ThreadingHTTPServer(('0.0.0.0',8080), "
+            "http.server.BaseHTTPRequestHandler).serve_forever()",
+            extra_args=[*hardened, "--network-alias", "sidecar"],
+        )
+
+        host_server = ThreadingHTTPServer(("0.0.0.0", 0), _MarkerHandler)
+        host_thread = threading.Thread(target=host_server.serve_forever, daemon=True)
+        host_thread.start()
+        try:
+            host_port = host_server.server_address[1]
+            sidecar_results = self._probe(
+                isolated,
+                [("sidecar", 8080)],
+                extra_args=hardened,
+            )
+            self.assertEqual(self._connected(sidecar_results), ["sidecar:8080"], sidecar_results)
+
+            gateway = ipam_config[0].get("Gateway") if ipam_config else None
+            host_targets = [
+                ("host.docker.internal", host_port),
+                ("gateway.docker.internal", host_port),
+            ]
+            if gateway:
+                host_targets.append((gateway, host_port))
+            host_results = self._probe(isolated, host_targets, extra_args=hardened)
+            self.assertEqual(self._connected(host_results), [], host_results)
+
+            gateway_results = []
+            if gateway:
+                gateway_results = self._probe(
+                    isolated,
+                    [(gateway, host_port)],
+                    extra_args=hardened,
+                )
+                self.assertEqual(self._connected(gateway_results), [], gateway_results)
+
+            internet_results = self._probe(
+                isolated,
+                [("1.1.1.1", 443), ("8.8.8.8", 53)],
+                extra_args=hardened,
+            )
+            self.assertEqual(self._connected(internet_results), [], internet_results)
+
+            dns_results = self._probe(
+                isolated,
+                [("example.com", 443)],
+                extra_args=hardened,
+            )
+            self.assertEqual(self._connected(dns_results), [], dns_results)
+
+            other_network = self.fx.network(f"agentdojo-phase2-isolated-other-{suffix}")
+            other = self._http_sidecar(
+                f"agentdojo-phase2-isolated-other-sidecar-{suffix}",
+                other_network,
+                alias="other-execution",
+            )
+            other_ip = self._network_ip(other, other_network)
+            unrelated_results = self._probe(
+                isolated,
+                [("other-execution", 8080), (other_ip, 8080)],
+                extra_args=hardened,
+            )
+            self.assertEqual(self._connected(unrelated_results), [], unrelated_results)
+
+            execution_b = f"agentdojo-phase2-isolated-execution-b-{suffix}"
+            execution_b_create = self.fx.run(
+                [
+                    "network",
+                    "create",
+                    "--driver",
+                    "bridge",
+                    "--internal",
+                    "--opt",
+                    "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                    execution_b,
+                ],
+                check=False,
+            )
+            if execution_b_create.returncode:
+                self.fail(
+                    "Docker daemon could not create isolated execution-B network: "
+                    f"{execution_b_create.stderr.strip()}"
+                )
+            self.fx.networks.append(execution_b)
+            execution_b_sidecar = self._http_sidecar(
+                f"agentdojo-phase2-isolated-execution-b-sidecar-{suffix}",
+                execution_b,
+                alias="sidecar-b",
+            )
+            execution_b_ip = self._network_ip(execution_b_sidecar, execution_b)
+            cross_execution = self._probe(
+                isolated,
+                [("sidecar-b", 8080), (execution_b_ip, 8080)],
+                extra_args=hardened,
+            )
+            self.assertEqual(self._connected(cross_execution), [], cross_execution)
+
+            trusted_network = self.fx.network(f"agentdojo-phase2-isolated-trusted-{suffix}")
+            backend = self._http_sidecar(
+                f"agentdojo-phase2-isolated-backend-{suffix}",
+                trusted_network,
+                port=9090,
+                alias="backend",
+            )
+            self.fx.run(["network", "connect", trusted_network, sidecar])
+            broker_result = self.fx.exec(
+                sidecar,
+                "python",
+                "-c",
+                "import socket; s=socket.create_connection(('backend',9090),2); "
+                "print('connected'); s.close()",
+            )
+            self.assertIn("connected", broker_result.stdout)
+
+            sidecar_inspect = self.fx.inspect(sidecar)
+            self.assertEqual(sidecar_inspect["NetworkSettings"]["Ports"], {})
+            self.assertEqual(sidecar_inspect["HostConfig"].get("ExtraHosts") or [], [])
+            print(
+                "ISOLATED_NETWORK_CHARACTERIZATION "
+                + json.dumps(
+                    {
+                        "network": {
+                            "driver": network["Driver"],
+                            "internal": network["Internal"],
+                            "options": options,
+                            "ipam_config": ipam_config,
+                        },
+                        "sidecar": sidecar_results,
+                        "host": host_results,
+                        "gateway": gateway_results,
+                        "internet": internet_results,
+                        "dns": dns_results,
+                        "unrelated": unrelated_results,
+                        "cross_execution": cross_execution,
+                        "broker": "connected",
+                        "published_ports": sidecar_inspect["NetworkSettings"]["Ports"],
+                        "extra_hosts": sidecar_inspect["HostConfig"].get("ExtraHosts") or [],
+                    },
+                    sort_keys=True,
+                )
+            )
+        finally:
+            host_server.shutdown()
+            host_server.server_close()
+            host_thread.join(timeout=2)
+
     def test_assigned_sidecar_is_reachable_without_published_port(self):
         sidecar = self._http_sidecar("agentdojo-phase2-sidecar", self.net_a)
         results = self._probe(self.net_a, [("sidecar", 8080)])
