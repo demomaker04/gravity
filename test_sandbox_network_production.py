@@ -135,6 +135,8 @@ print(json.dumps(out,sort_keys=True))
                 "--security-opt=no-new-privileges",
                 "--user",
                 "10001:10001",
+                "-e",
+                "PYTHONPATH=/workspace",
                 "-v",
                 f"{work}:/workspace:ro",
                 server.DOCKER_IMAGE,
@@ -144,6 +146,8 @@ print(json.dumps(out,sort_keys=True))
             result = subprocess.run(command, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr[-500:])
             metadata = json.loads(result.stdout.strip())
+            self.assertEqual(metadata["pwd"], "/workspace", json.dumps(metadata, sort_keys=True))
+            self.assertIn("/workspace", metadata["sys_path"], json.dumps(metadata, sort_keys=True))
             required = (
                 metadata["workspace"],
                 metadata["candidate"]["exists"],
