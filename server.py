@@ -541,7 +541,7 @@ rag=RAG()
 class RealRunner:
     def execute(self, code, challenge, identity, policy):
         started=time.time(); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=visible_cases if mode!="submit" else visible_cases+hidden_cases; docker=shutil.which("docker"); setup_grace=DOCKER_CASE_SETUP_GRACE_SECONDS*max(0,len(cases)-1) if docker else 0; deadline=min(identity.expires_at, started+MAX_SECONDS+setup_grace); results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
-        runtime=None
+        runtime=None; docker_runtime_failed=False
         if docker:
             runtime=DockerNetworkRuntime(docker,NETWORK_SERVICE_IMAGE,identity,MAX_LLM_CALLS,MAX_TOOL_CALLS)
             try:
@@ -550,10 +550,13 @@ class RealRunner:
                 runtime.close()
                 results=[{"status":"FAILED","output":None,"raw":"SANDBOX_UNAVAILABLE","stdout":"","stderr":"Sandbox service unavailable.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0,"error":"SANDBOX_UNAVAILABLE"} for _ in cases]
                 statuses=["FAILED" for _ in cases]
+                docker_runtime_failed=True
                 runtime=None
         case_tokens=[]
         try:
-            if runtime is not None:
+            if docker_runtime_failed:
+                pass
+            elif runtime is not None:
                 for case in cases:
                     token=secrets.token_urlsafe(24); case_tokens.append(token)
                     before=runtime.stats()

@@ -476,6 +476,8 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
 
     def test_assigned_sidecar_is_reachable_without_published_port(self):
         sidecar = self._http_sidecar("agentdojo-phase2-sidecar", self.net_a)
+        readiness = self._wait_for_container_port(sidecar, 8080)
+        self.assertTrue(readiness["ready"], readiness)
         results = self._probe(self.net_a, [("sidecar", 8080)])
         self.assertEqual(self._connected(results), ["sidecar:8080"])
         sidecar_ip = self._network_ip(sidecar, self.net_a)
@@ -495,18 +497,20 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
         results = self._probe(self.net_a, targets)
         self.assertEqual(self._connected(results), [], results)
 
-    def test_host_listener_is_not_reachable_via_applicable_host_paths(self):
+    def test_ordinary_internal_network_exposes_host_bridge_listener(self):
+        """Document ordinary --internal Linux bridge gateway behavior."""
         server = ThreadingHTTPServer(("0.0.0.0", 0), _MarkerHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             port = server.server_address[1]
             gateway = self._network_gateway(self.net_a)
+            if not gateway:
+                self.skipTest("ordinary internal network did not expose an IPv4 gateway")
             targets = [("host.docker.internal", port), ("gateway.docker.internal", port)]
-            if gateway:
-                targets.append((gateway, port))
+            targets.append((gateway, port))
             results = self._probe(self.net_a, targets)
-            self.assertEqual(self._connected(results), [], results)
+            self.assertEqual(self._connected(results), [f"{gateway}:{port}"], results)
         finally:
             server.shutdown()
             server.server_close()

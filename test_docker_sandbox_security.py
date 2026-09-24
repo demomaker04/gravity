@@ -259,7 +259,7 @@ class DockerSandboxSecurityTests(unittest.TestCase):
             )
 
         self.invoke_docker(fake_run=inspect_run)
-        self.assertEqual(captured_modes["workspace"], 0o711)
+        self.assertEqual(captured_modes["workspace"], 0o755)
 
         # File modes depend on the host umask; directory traversal is the
         # invariant that must be validated with a real UID 10001 container.

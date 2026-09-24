@@ -142,7 +142,18 @@ class DockerNetworkRuntime:
         suffix = secrets.token_hex(10)
         network = f"agentdojo-case-{suffix}"
         sidecar = f"agentdojo-sidecar-{suffix}"
-        self._run(["network", "create", "--driver", "bridge", "--internal", network])
+        self._run(
+            [
+                "network",
+                "create",
+                "--driver",
+                "bridge",
+                "--internal",
+                "--opt",
+                "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                network,
+            ]
+        )
         env = {
             "CODEFORGE_EXECUTION_TOKEN": token,
             "AGENTDOJO_IDENTITY_JSON": json.dumps(asdict(identity), separators=(",", ":")),

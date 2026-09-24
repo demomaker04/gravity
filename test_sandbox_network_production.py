@@ -14,6 +14,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import server
 from execution import ChallengePolicy, ExecutionIdentity
@@ -219,6 +220,158 @@ print(json.dumps(out,sort_keys=True))
             )
         self.assertTrue(all(item["tests_passed"] == item["tests_total"] for item in results))
         self.assertEqual(len({item["execution_id"] for item in results}), 2)
+
+    def test_production_case_network_uses_isolated_gateway(self):
+        runtime = server.DockerNetworkRuntime(
+            shutil.which("docker"),
+            server.NETWORK_SERVICE_IMAGE,
+            self._identity("network-config"),
+            server.MAX_LLM_CALLS,
+            server.MAX_TOOL_CALLS,
+        )
+        policy = ChallengePolicy(True, frozenset())
+        try:
+            runtime.start()
+            case_network, sidecar = runtime.start_case(
+                "test-case-token",
+                self._identity("network-case"),
+                policy,
+            )
+            case_data = json.loads(
+                subprocess.run(
+                    [runtime.docker, "network", "inspect", case_network],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )[0]
+            broker_data = json.loads(
+                subprocess.run(
+                    [runtime.docker, "network", "inspect", runtime.broker_network],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )[0]
+            sidecar_data = json.loads(
+                subprocess.run(
+                    [runtime.docker, "inspect", sidecar],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )[0]
+            self.assertEqual(case_data["Driver"], "bridge")
+            self.assertTrue(case_data["Internal"])
+            self.assertEqual(
+                (case_data.get("Options") or {}).get(
+                    "com.docker.network.bridge.gateway_mode_ipv4"
+                ),
+                "isolated",
+            )
+            self.assertNotEqual(
+                (broker_data.get("Options") or {}).get(
+                    "com.docker.network.bridge.gateway_mode_ipv4"
+                ),
+                "isolated",
+            )
+            self.assertEqual(sidecar_data["NetworkSettings"]["Ports"], {})
+            self.assertEqual(sidecar_data["HostConfig"].get("ExtraHosts") or [], [])
+        finally:
+            runtime.close()
+
+
+class ProductionNetworkRuntimeUnitTests(unittest.TestCase):
+    @staticmethod
+    def _identity():
+        issued = time.time()
+        return ExecutionIdentity(
+            f"issue6-runtime-unit-{time.time_ns()}",
+            1,
+            1,
+            "first-llm-call",
+            "run",
+            issued,
+            issued + 60,
+        )
+
+    def test_case_network_uses_isolated_option_and_broker_network_does_not(self):
+        runtime = server.DockerNetworkRuntime(
+            "/usr/bin/docker",
+            "network-service:test",
+            self._identity(),
+            3,
+            3,
+        )
+        with patch.object(runtime, "_wait_for_port"), patch.object(
+            runtime, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ) as run:
+            runtime.start()
+            runtime.start_case(
+                "case-token",
+                self._identity(),
+                ChallengePolicy(True, frozenset()),
+            )
+        creates = [call.args[0] for call in run.call_args_list if call.args[0][:2] == ["network", "create"]]
+        self.assertEqual(len(creates), 2)
+        self.assertNotIn("com.docker.network.bridge.gateway_mode_ipv4=isolated", creates[0])
+        self.assertIn("com.docker.network.bridge.gateway_mode_ipv4=isolated", creates[1])
+
+    def test_case_network_creation_fails_closed_without_ordinary_fallback(self):
+        runtime = server.DockerNetworkRuntime(
+            "/usr/bin/docker",
+            "network-service:test",
+            self._identity(),
+            3,
+            3,
+        )
+
+        def fail_isolated_create(args, **_kwargs):
+            if args[:2] == ["network", "create"] and "agentdojo-case-" in args[-1]:
+                raise server.DockerNetworkRuntimeError("isolated network unavailable")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with patch.object(runtime, "_run", side_effect=fail_isolated_create) as run:
+            with self.assertRaises(server.DockerNetworkRuntimeError):
+                runtime.start_case(
+                    "case-token",
+                    self._identity(),
+                    ChallengePolicy(True, frozenset()),
+                )
+        creates = [call.args[0] for call in run.call_args_list if call.args[0][:2] == ["network", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertIn("com.docker.network.bridge.gateway_mode_ipv4=isolated", creates[0])
+
+    def test_real_runner_returns_sandbox_unavailable_without_local_fallback(self):
+        class FailingRuntime:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise server.DockerNetworkRuntimeError("isolated network unavailable")
+
+            def close(self):
+                pass
+
+        challenge = {
+            "id": 1,
+            "slug": "first-llm-call",
+            "entry_point": "agent",
+            "entry_signature": "agent(user_request: str) -> dict",
+        }
+        with patch.object(server.shutil, "which", return_value="/usr/bin/docker"), patch.object(
+            server, "DockerNetworkRuntime", FailingRuntime
+        ), patch.object(server.RealRunner, "_case", side_effect=AssertionError("local fallback used")):
+            result = server.RealRunner().execute(
+                "def agent(user_request): return {'ok': True}",
+                challenge,
+                self._identity(),
+                ChallengePolicy(True, frozenset()),
+            )
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["llm_calls"], 0)
+        self.assertEqual(result["tool_calls"], 0)
+        self.assertEqual(result["tests_passed"], 0)
 
 
 if __name__ == "__main__":
