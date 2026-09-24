@@ -4,6 +4,7 @@ These tests exercise RealRunner itself, rather than the Phase 3 fixture
 harness.  They are opt-in because they create real Docker services.
 """
 
+import json
 import os
 import time
 import unittest
@@ -18,6 +19,35 @@ RUN_REAL_DOCKER = os.getenv("RUN_DOCKER_NETWORK_PRODUCTION") == "1"
 
 @unittest.skipUnless(RUN_REAL_DOCKER, "set RUN_DOCKER_NETWORK_PRODUCTION=1 for production Docker checks")
 class ProductionSandboxNetworkTests(unittest.TestCase):
+    @staticmethod
+    def _safe_failure_summary(result):
+        """Select diagnostic fields without exposing candidate/trust data."""
+        return {
+            "execution_id": result.get("execution_id"),
+            "status": result.get("status"),
+            "duration_ms": result.get("duration_ms"),
+            "llm_calls": result.get("llm_calls"),
+            "tool_calls": result.get("tool_calls"),
+            "tests_passed": result.get("tests_passed"),
+            "tests_total": result.get("tests_total"),
+            "score": result.get("score"),
+            "breakdown": result.get("breakdown"),
+            "feedback": result.get("feedback"),
+            "diagnostics": [
+                {"title": item.get("title"), "hint": item.get("hint")}
+                for item in (result.get("diagnostics") or [])
+            ],
+            "test_results": [
+                {
+                    "name": item.get("name"),
+                    "passed": item.get("passed"),
+                    "functional": item.get("functional"),
+                    "security": item.get("security"),
+                }
+                for item in (result.get("test_results") or [])
+            ],
+        }
+
     def _identity(self, suffix):
         issued = time.time()
         return ExecutionIdentity(
@@ -54,7 +84,13 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(run, ("a", "b")))
 
-        self.assertEqual([item["status"] for item in results], ["COMPLETED", "COMPLETED"])
+        statuses = [item.get("status") for item in results]
+        if statuses != ["COMPLETED", "COMPLETED"]:
+            safe_results = [self._safe_failure_summary(item) for item in results]
+            self.fail(
+                "Concurrent production execution failure; safe diagnostics: "
+                + json.dumps(safe_results, sort_keys=True)
+            )
         self.assertTrue(all(item["tests_passed"] == item["tests_total"] for item in results))
         self.assertEqual(len({item["execution_id"] for item in results}), 2)
 
