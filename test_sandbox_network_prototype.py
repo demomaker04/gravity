@@ -193,16 +193,16 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
             container,
             "python",
             "-c",
-            "import os; "
-            "assert os.path.isdir('/app'); "
-            "assert os.access('/app', os.R_OK); "
-            "assert os.access('/app', os.X_OK); "
+            "import os\n"
+            "assert os.path.isdir('/app')\n"
+            "assert os.access('/app', os.R_OK)\n"
+            "assert os.access('/app', os.X_OK)\n"
             "try:\n"
-            " open('/app/.agentdojo-write-probe', 'wb').close()\n"
+            "    open('/app/.agentdojo-write-probe', 'wb').close()\n"
             "except OSError as exc:\n"
-            " print(type(exc).__name__)\n"
+            "    print(type(exc).__name__)\n"
             "else:\n"
-            " raise SystemExit('trusted mount is writable')",
+            "    raise SystemExit('trusted mount is writable')",
         )
         self.assertEqual(result.stdout.strip(), "PermissionError", result.stdout)
 
@@ -218,6 +218,7 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
         network = network or self.net_a
         with tempfile.TemporaryDirectory(prefix="agentdojo-phase3-candidate-") as directory:
             root = Path(directory)
+            os.chmod(root, 0o755)
             sdk = root / "platform_sdk"
             sdk.mkdir()
             (sdk / "__init__.py").write_text(sdk_source())
@@ -452,15 +453,15 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
             "    try: print(llm.generate('request: hello'))\n"
             "    except Exception as exc: print(type(exc).__name__ + ':' + str(exc))\n"
         )
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("LLM_CALL_LIMIT_EXCEEDED", result.stdout)
 
         second_net = self.fx.network(f"agentdojo-phase3-budget-second-{time.time_ns()}")
         self._start_sidecar(network=second_net, alias="sidecar-second")
         self._wait_for_sidecar(second_net, "sidecar-second")
         second = self._llm(network=second_net, host="sidecar-second")
-        self.assertNotEqual(second.returncode, 0)
-        self.assertIn("LLM_CALL_LIMIT_EXCEEDED", second.stderr)
+        self.assertNotEqual(second.returncode, 0, second.stderr)
+        self.assertIn("LLM_CALL_LIMIT_EXCEEDED", second.stderr, second.stdout)
 
     def test_malformed_requests_fail_closed(self):
         self._start_broker()
@@ -515,7 +516,7 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
             "try: llm.generate('request: hello')\n"
             "except Exception as exc: print(str(exc)[:240])\n"
         )
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(len(result.stdout), 1000)
         self.assertNotIn("Traceback", result.stdout)
         self.assertIn("broker unavailable", result.stdout)
