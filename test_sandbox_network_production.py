@@ -84,12 +84,11 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
         }
 
     def test_linux_candidate_workspace_import_characterization(self):
-        """Characterize the exact candidate mount/import path used by Docker."""
+        """Characterize Linux bind-mount permissions and Python discovery."""
         docker = shutil.which("docker")
         self.assertIsNotNone(docker, "docker CLI is required")
         with tempfile.TemporaryDirectory(prefix="agentdojo-linux-import-") as directory:
             work = Path(directory)
-            os.chmod(work, 0o711)
             (work / "candidate.py").write_text("from platform_sdk import llm\n")
             sdk = work / "platform_sdk"
             sdk.mkdir()
@@ -102,15 +101,30 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
 def info(path):
     value=os.stat(path)
     return {'exists':True,'mode':oct(stat.S_IMODE(value.st_mode)),'uid':value.st_uid,'gid':value.st_gid}
+def operation(function):
+    try:
+        function()
+        return {'ok':True,'error_type':None}
+    except Exception as exc:
+        return {'ok':False,'error_type':type(exc).__name__}
+def module_spec(name):
+    try:
+        return {'found':importlib.util.find_spec(name) is not None,'error_type':None}
+    except Exception as exc:
+        return {'found':False,'error_type':type(exc).__name__}
 out={
     'pwd':os.getcwd(),
-    'workspace':os.path.isdir('/workspace'),
+    'workspace':info('/workspace') if os.path.isdir('/workspace') else {'exists':False},
+    'workspace_readable':os.access('/workspace',os.R_OK),
+    'workspace_executable':os.access('/workspace',os.X_OK),
+    'workspace_listdir':operation(lambda: os.listdir('/workspace')),
+    'candidate_open':operation(lambda: open('/workspace/candidate.py','rb').close()),
     'candidate':info('/workspace/candidate.py') if os.path.exists('/workspace/candidate.py') else {'exists':False},
     'platform_sdk':info('/workspace/platform_sdk') if os.path.exists('/workspace/platform_sdk') else {'exists':False},
     'sdk_file':info('/workspace/platform_sdk/__init__.py') if os.path.exists('/workspace/platform_sdk/__init__.py') else {'exists':False},
     'sys_path':[item for item in sys.path if item in ('','/workspace') or 'workspace' in item],
-    'candidate_spec':bool(importlib.util.find_spec('candidate')),
-    'platform_sdk_spec':bool(importlib.util.find_spec('platform_sdk')),
+    'candidate_spec':module_spec('candidate'),
+    'platform_sdk_spec':module_spec('platform_sdk'),
 }
 try:
     importlib.import_module('candidate')
@@ -123,40 +137,57 @@ except Exception as exc:
     out['candidate_import_error_name']=getattr(exc,'name',None)
 print(json.dumps(out,sort_keys=True))
 """
-            command = [
-                docker,
-                "run",
-                "--rm",
-                "--network=none",
-                "--read-only",
-                "--tmpfs",
-                "/tmp:rw,noexec,nosuid,size=32m",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user",
-                "10001:10001",
-                "-e",
-                "PYTHONPATH=/workspace",
-                "-v",
-                f"{work}:/workspace:ro",
-                server.DOCKER_IMAGE,
-                "-c",
-                probe,
-            ]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr[-500:])
-            metadata = json.loads(result.stdout.strip())
-            self.assertEqual(metadata["pwd"], "/workspace", json.dumps(metadata, sort_keys=True))
-            self.assertIn("/workspace", metadata["sys_path"], json.dumps(metadata, sort_keys=True))
-            required = (
-                metadata["workspace"],
-                metadata["candidate"]["exists"],
-                metadata["platform_sdk"]["exists"],
-                metadata["candidate_spec"],
-                metadata["platform_sdk_spec"],
-                metadata["candidate_import"],
-            )
-            self.assertTrue(all(required), json.dumps(metadata, sort_keys=True))
+            observations = {}
+            for mode in (0o711, 0o755):
+                os.chmod(work, mode)
+                for use_pythonpath in (False, True):
+                    command = [
+                        docker,
+                        "run",
+                        "--rm",
+                        "--network=none",
+                        "--read-only",
+                        "--tmpfs",
+                        "/tmp:rw,noexec,nosuid,size=32m",
+                        "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges",
+                        "--user",
+                        "10001:10001",
+                        "-v",
+                        f"{work}:/workspace:ro",
+                    ]
+                    if use_pythonpath:
+                        command.extend(("-e", "PYTHONPATH=/workspace"))
+                    command.extend((server.DOCKER_IMAGE, "-c", probe))
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr[-500:])
+                    key = f"{mode:o}_{'with' if use_pythonpath else 'without'}_pythonpath"
+                    observations[key] = json.loads(result.stdout.strip())
+
+            for key, metadata in observations.items():
+                diagnostic = json.dumps({key: metadata}, sort_keys=True)
+                self.assertEqual(metadata["pwd"], "/workspace", diagnostic)
+                self.assertTrue(metadata["workspace"]["exists"], diagnostic)
+                self.assertTrue(metadata["candidate"]["exists"], diagnostic)
+                self.assertTrue(metadata["platform_sdk"]["exists"], diagnostic)
+                self.assertTrue(metadata["candidate_open"]["ok"], diagnostic)
+
+            denied = observations["711_without_pythonpath"]
+            denied_with_path = observations["711_with_pythonpath"]
+            readable = observations["755_without_pythonpath"]
+            readable_with_path = observations["755_with_pythonpath"]
+            self.assertFalse(denied["workspace_readable"], json.dumps(denied, sort_keys=True))
+            self.assertTrue(denied["workspace_executable"], json.dumps(denied, sort_keys=True))
+            self.assertFalse(denied["workspace_listdir"]["ok"], json.dumps(denied, sort_keys=True))
+            self.assertEqual(denied["workspace_listdir"]["error_type"], "PermissionError", json.dumps(denied, sort_keys=True))
+            self.assertTrue(denied["candidate_spec"]["found"] is False, json.dumps(denied, sort_keys=True))
+            self.assertTrue(denied_with_path["candidate_spec"]["found"] is False, json.dumps(denied_with_path, sort_keys=True))
+            self.assertTrue(readable["candidate_spec"]["found"], json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable["platform_sdk_spec"]["found"], json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable["candidate_import"], json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable_with_path["candidate_spec"]["found"], json.dumps(readable_with_path, sort_keys=True))
+            self.assertTrue(readable_with_path["platform_sdk_spec"]["found"], json.dumps(readable_with_path, sort_keys=True))
+            self.assertTrue(readable_with_path["candidate_import"], json.dumps(readable_with_path, sort_keys=True))
 
     def test_concurrent_executions_use_independent_production_topologies(self):
         code = (
