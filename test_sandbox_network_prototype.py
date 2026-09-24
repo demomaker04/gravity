@@ -54,6 +54,7 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
         self.net_b = self.fx.network(f"agentdojo-phase3-b-{suffix}")
         self.trusted_dir = tempfile.TemporaryDirectory(prefix="agentdojo-phase3-trusted-")
         root = Path(self.trusted_dir.name)
+        os.chmod(root, 0o755)
         shutil.copy2(Path(__file__).parent / "server.py", root / "server.py")
         shutil.copy2(Path(__file__).parent / "evaluator.py", root / "evaluator.py")
         shutil.copytree(Path(__file__).parent / "execution", root / "execution")
@@ -186,6 +187,32 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
                 return
             time.sleep(.2)
         self.fail("prototype broker did not become ready")
+
+    def _assert_trusted_mount_read_only(self, container):
+        result = self.fx.exec(
+            container,
+            "python",
+            "-c",
+            "import os; "
+            "assert os.path.isdir('/app'); "
+            "assert os.access('/app', os.R_OK); "
+            "assert os.access('/app', os.X_OK); "
+            "try:\n"
+            " open('/app/.agentdojo-write-probe', 'wb').close()\n"
+            "except OSError as exc:\n"
+            " print(type(exc).__name__)\n"
+            "else:\n"
+            " raise SystemExit('trusted mount is writable')",
+        )
+        self.assertEqual(result.stdout.strip(), "PermissionError", result.stdout)
+
+    def test_trusted_mount_is_readable_but_not_writable(self):
+        broker = self._start_broker()
+        sidecar = self._start_sidecar()
+        self._wait_for_broker()
+        self._wait_for_sidecar(self.net_a)
+        self._assert_trusted_mount_read_only(broker)
+        self._assert_trusted_mount_read_only(sidecar)
 
     def _candidate(self, code, *, token="execution-token-a", network=None, host="sidecar"):
         network = network or self.net_a
