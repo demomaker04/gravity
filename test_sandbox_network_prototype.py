@@ -193,6 +193,7 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
             container,
             "python",
             "-c",
+            "import errno\n"
             "import os\n"
             "assert os.path.isdir('/app')\n"
             "assert os.access('/app', os.R_OK)\n"
@@ -200,11 +201,14 @@ class SandboxNetworkPrototypeTests(unittest.TestCase):
             "try:\n"
             "    open('/app/.agentdojo-write-probe', 'wb').close()\n"
             "except OSError as exc:\n"
-            "    print(type(exc).__name__)\n"
+            "    assert exc.errno in {errno.EROFS, errno.EACCES, errno.EPERM}, (\n"
+            "        f'unexpected write failure errno: {exc.errno}'\n"
+            "    )\n"
+            "    print(exc.errno)\n"
             "else:\n"
             "    raise SystemExit('trusted mount is writable')",
         )
-        self.assertEqual(result.stdout.strip(), "PermissionError", result.stdout)
+        self.assertTrue(result.stdout.strip(), result.stdout)
 
     def test_trusted_mount_is_readable_but_not_writable(self):
         broker = self._start_broker()
