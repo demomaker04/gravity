@@ -7,9 +7,13 @@ harness.  They are opt-in because they create real Docker services.
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import server
 from execution import ChallengePolicy, ExecutionIdentity
@@ -78,6 +82,77 @@ class ProductionSandboxNetworkTests(unittest.TestCase):
             "entry_point": "agent",
             "entry_signature": "agent(user_request: str) -> dict",
         }
+
+    def test_linux_candidate_workspace_import_characterization(self):
+        """Characterize the exact candidate mount/import path used by Docker."""
+        docker = shutil.which("docker")
+        self.assertIsNotNone(docker, "docker CLI is required")
+        with tempfile.TemporaryDirectory(prefix="agentdojo-linux-import-") as directory:
+            work = Path(directory)
+            os.chmod(work, 0o711)
+            (work / "candidate.py").write_text("from platform_sdk import llm\n")
+            sdk = work / "platform_sdk"
+            sdk.mkdir()
+            os.chmod(sdk, 0o755)
+            (sdk / "__init__.py").write_text("llm = object()\n")
+            os.chmod(work / "candidate.py", 0o644)
+            os.chmod(sdk / "__init__.py", 0o644)
+
+            probe = """import importlib.util,json,os,stat,sys
+def info(path):
+    value=os.stat(path)
+    return {'exists':True,'mode':oct(stat.S_IMODE(value.st_mode)),'uid':value.st_uid,'gid':value.st_gid}
+out={
+    'pwd':os.getcwd(),
+    'workspace':os.path.isdir('/workspace'),
+    'candidate':info('/workspace/candidate.py') if os.path.exists('/workspace/candidate.py') else {'exists':False},
+    'platform_sdk':info('/workspace/platform_sdk') if os.path.exists('/workspace/platform_sdk') else {'exists':False},
+    'sdk_file':info('/workspace/platform_sdk/__init__.py') if os.path.exists('/workspace/platform_sdk/__init__.py') else {'exists':False},
+    'sys_path':[item for item in sys.path if item in ('','/workspace') or 'workspace' in item],
+    'candidate_spec':bool(importlib.util.find_spec('candidate')),
+    'platform_sdk_spec':bool(importlib.util.find_spec('platform_sdk')),
+}
+try:
+    importlib.import_module('candidate')
+    out['candidate_import']=True
+    out['candidate_import_error_type']=None
+    out['candidate_import_error_name']=None
+except Exception as exc:
+    out['candidate_import']=False
+    out['candidate_import_error_type']=type(exc).__name__
+    out['candidate_import_error_name']=getattr(exc,'name',None)
+print(json.dumps(out,sort_keys=True))
+"""
+            command = [
+                docker,
+                "run",
+                "--rm",
+                "--network=none",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=32m",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user",
+                "10001:10001",
+                "-v",
+                f"{work}:/workspace:ro",
+                server.DOCKER_IMAGE,
+                "-c",
+                probe,
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            metadata = json.loads(result.stdout.strip())
+            required = (
+                metadata["workspace"],
+                metadata["candidate"]["exists"],
+                metadata["platform_sdk"]["exists"],
+                metadata["candidate_spec"],
+                metadata["platform_sdk_spec"],
+                metadata["candidate_import"],
+            )
+            self.assertTrue(all(required), json.dumps(metadata, sort_keys=True))
 
     def test_concurrent_executions_use_independent_production_topologies(self):
         code = (
