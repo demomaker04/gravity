@@ -119,6 +119,7 @@ out={
     'workspace_executable':os.access('/workspace',os.X_OK),
     'workspace_listdir':operation(lambda: os.listdir('/workspace')),
     'candidate_open':operation(lambda: open('/workspace/candidate.py','rb').close()),
+    'workspace_write':operation(lambda: open('/workspace/.agentdojo-write-probe','wb').close()),
     'candidate':info('/workspace/candidate.py') if os.path.exists('/workspace/candidate.py') else {'exists':False},
     'platform_sdk':info('/workspace/platform_sdk') if os.path.exists('/workspace/platform_sdk') else {'exists':False},
     'sdk_file':info('/workspace/platform_sdk/__init__.py') if os.path.exists('/workspace/platform_sdk/__init__.py') else {'exists':False},
@@ -185,6 +186,11 @@ print(json.dumps(out,sort_keys=True))
             self.assertTrue(readable["candidate_spec"]["found"], json.dumps(readable, sort_keys=True))
             self.assertTrue(readable["platform_sdk_spec"]["found"], json.dumps(readable, sort_keys=True))
             self.assertTrue(readable["candidate_import"], json.dumps(readable, sort_keys=True))
+            self.assertEqual(readable["workspace"]["mode"], "0o755", json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable["workspace_readable"], json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable["workspace_executable"], json.dumps(readable, sort_keys=True))
+            self.assertTrue(readable["workspace_listdir"]["ok"], json.dumps(readable, sort_keys=True))
+            self.assertFalse(readable["workspace_write"]["ok"], json.dumps(readable, sort_keys=True))
             self.assertTrue(readable_with_path["candidate_spec"]["found"], json.dumps(readable_with_path, sort_keys=True))
             self.assertTrue(readable_with_path["platform_sdk_spec"]["found"], json.dumps(readable_with_path, sort_keys=True))
             self.assertTrue(readable_with_path["candidate_import"], json.dumps(readable_with_path, sort_keys=True))
