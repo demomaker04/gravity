@@ -206,6 +206,32 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
+    def _wait_for_container_port(self, container, port, timeout=10):
+        """Wait for a disposable service without exposing its stderr."""
+        deadline = time.monotonic() + timeout
+        last = {"ready": False, "running": False, "exit_code": None}
+        probe = (
+            "import json,socket; "
+            f"s=socket.create_connection(('127.0.0.1',{int(port)}),1); "
+            "s.close(); print(json.dumps({'ready':True}))"
+        )
+        while time.monotonic() < deadline:
+            state = self.fx.inspect(container).get("State", {})
+            last = {
+                "ready": False,
+                "running": bool(state.get("Running")),
+                "status": state.get("Status"),
+                "exit_code": state.get("ExitCode"),
+            }
+            if not state.get("Running"):
+                return last
+            result = self.fx.exec(container, "python", "-c", probe, check=False)
+            if result.returncode == 0:
+                return {"ready": True, "running": True, "status": "running", "exit_code": 0}
+            time.sleep(0.1)
+        last["timeout"] = True
+        return last
+
     @staticmethod
     def _connected(results):
         return [item["target"] for item in results if item.get("tcp") == "connected"]
@@ -281,6 +307,7 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
             "http.server.BaseHTTPRequestHandler).serve_forever()",
             extra_args=[*hardened, "--network-alias", "sidecar"],
         )
+        sidecar_ready = self._wait_for_container_port(sidecar, 8080)
 
         host_server = ThreadingHTTPServer(("0.0.0.0", 0), _MarkerHandler)
         host_thread = threading.Thread(target=host_server.serve_forever, daemon=True)
@@ -292,7 +319,6 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                 [("sidecar", 8080)],
                 extra_args=hardened,
             )
-            self.assertEqual(self._connected(sidecar_results), ["sidecar:8080"], sidecar_results)
 
             gateway = ipam_config[0].get("Gateway") if ipam_config else None
             host_targets = [
@@ -302,7 +328,6 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
             if gateway:
                 host_targets.append((gateway, host_port))
             host_results = self._probe(isolated, host_targets, extra_args=hardened)
-            self.assertEqual(self._connected(host_results), [], host_results)
 
             gateway_results = []
             if gateway:
@@ -311,21 +336,18 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                     [(gateway, host_port)],
                     extra_args=hardened,
                 )
-                self.assertEqual(self._connected(gateway_results), [], gateway_results)
 
             internet_results = self._probe(
                 isolated,
                 [("1.1.1.1", 443), ("8.8.8.8", 53)],
                 extra_args=hardened,
             )
-            self.assertEqual(self._connected(internet_results), [], internet_results)
 
             dns_results = self._probe(
                 isolated,
                 [("example.com", 443)],
                 extra_args=hardened,
             )
-            self.assertEqual(self._connected(dns_results), [], dns_results)
 
             other_network = self.fx.network(f"agentdojo-phase2-isolated-other-{suffix}")
             other = self._http_sidecar(
@@ -333,13 +355,13 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                 other_network,
                 alias="other-execution",
             )
+            other_ready = self._wait_for_container_port(other, 8080)
             other_ip = self._network_ip(other, other_network)
             unrelated_results = self._probe(
                 isolated,
                 [("other-execution", 8080), (other_ip, 8080)],
                 extra_args=hardened,
             )
-            self.assertEqual(self._connected(unrelated_results), [], unrelated_results)
 
             execution_b = f"agentdojo-phase2-isolated-execution-b-{suffix}"
             execution_b_create = self.fx.run(
@@ -366,13 +388,13 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                 execution_b,
                 alias="sidecar-b",
             )
+            execution_b_ready = self._wait_for_container_port(execution_b_sidecar, 8080)
             execution_b_ip = self._network_ip(execution_b_sidecar, execution_b)
             cross_execution = self._probe(
                 isolated,
                 [("sidecar-b", 8080), (execution_b_ip, 8080)],
                 extra_args=hardened,
             )
-            self.assertEqual(self._connected(cross_execution), [], cross_execution)
 
             trusted_network = self.fx.network(f"agentdojo-phase2-isolated-trusted-{suffix}")
             backend = self._http_sidecar(
@@ -382,18 +404,30 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                 alias="backend",
             )
             self.fx.run(["network", "connect", trusted_network, sidecar])
-            broker_result = self.fx.exec(
-                sidecar,
-                "python",
-                "-c",
-                "import socket; s=socket.create_connection(('backend',9090),2); "
-                "print('connected'); s.close()",
-            )
-            self.assertIn("connected", broker_result.stdout)
+            backend_ready = self._wait_for_container_port(backend, 9090)
+            broker_result = {"connected": False, "error_type": "sidecar_not_ready"}
+            if sidecar_ready["ready"]:
+                broker_probe = (
+                    "import json,socket\n"
+                    "try:\n"
+                    " s=socket.create_connection(('backend',9090),2); s.close(); "
+                    " print(json.dumps({'connected':True,'error_type':None}))\n"
+                    "except Exception as exc:\n"
+                    " print(json.dumps({'connected':False,'error_type':type(exc).__name__})); raise SystemExit(1)"
+                )
+                broker_process = self.fx.exec(
+                    sidecar,
+                    "python",
+                    "-c",
+                    broker_probe,
+                    check=False,
+                )
+                try:
+                    broker_result = json.loads(broker_process.stdout.strip().splitlines()[-1])
+                except (IndexError, json.JSONDecodeError):
+                    broker_result = {"connected": False, "error_type": "no_probe_result"}
 
             sidecar_inspect = self.fx.inspect(sidecar)
-            self.assertEqual(sidecar_inspect["NetworkSettings"]["Ports"], {})
-            self.assertEqual(sidecar_inspect["HostConfig"].get("ExtraHosts") or [], [])
             print(
                 "ISOLATED_NETWORK_CHARACTERIZATION "
                 + json.dumps(
@@ -404,20 +438,37 @@ class SandboxNetworkIsolationTests(unittest.TestCase):
                             "options": options,
                             "ipam_config": ipam_config,
                         },
+                        "sidecar_ready": sidecar_ready,
                         "sidecar": sidecar_results,
                         "host": host_results,
                         "gateway": gateway_results,
                         "internet": internet_results,
                         "dns": dns_results,
                         "unrelated": unrelated_results,
+                        "unrelated_ready": other_ready,
                         "cross_execution": cross_execution,
-                        "broker": "connected",
+                        "execution_b_ready": execution_b_ready,
+                        "backend_ready": backend_ready,
+                        "broker": broker_result,
                         "published_ports": sidecar_inspect["NetworkSettings"]["Ports"],
                         "extra_hosts": sidecar_inspect["HostConfig"].get("ExtraHosts") or [],
                     },
                     sort_keys=True,
                 )
             )
+            self.assertTrue(sidecar_ready["ready"], sidecar_ready)
+            self.assertEqual(self._connected(sidecar_results), ["sidecar:8080"], sidecar_results)
+            self.assertEqual(self._connected(host_results), [], host_results)
+            self.assertEqual(self._connected(internet_results), [], internet_results)
+            self.assertEqual(self._connected(dns_results), [], dns_results)
+            self.assertTrue(other_ready["ready"], other_ready)
+            self.assertEqual(self._connected(unrelated_results), [], unrelated_results)
+            self.assertTrue(execution_b_ready["ready"], execution_b_ready)
+            self.assertEqual(self._connected(cross_execution), [], cross_execution)
+            self.assertTrue(backend_ready["ready"], backend_ready)
+            self.assertTrue(broker_result["connected"], broker_result)
+            self.assertEqual(sidecar_inspect["NetworkSettings"]["Ports"], {})
+            self.assertEqual(sidecar_inspect["HostConfig"].get("ExtraHosts") or [], [])
         finally:
             host_server.shutdown()
             host_server.server_close()
