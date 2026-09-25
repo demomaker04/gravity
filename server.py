@@ -10,6 +10,8 @@ from evaluator import (HIDDEN_CASES, VISIBLE_CASES, STRUCTURED_HIDDEN_CASES,
                        FIRST_LLM_VISIBLE_CASES, evaluate, evaluate_structured,
                        evaluate_first_llm)
 from execution import ChallengePolicy, ExecutionIdentity, ExecutionOrchestrator, ExecutionValidationError
+from execution.network.protocol import sdk_source as TCP_SDK_SOURCE
+from execution.network.runtime import DockerNetworkRuntime, DockerNetworkRuntimeError
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.getenv("CODEFORGE_DB", ROOT / "codeforge.db"))
@@ -26,6 +28,10 @@ MAX_TOKENS = int(os.getenv("MAX_TOKENS", "800"))
 MAX_LLM_PROMPT_CHARS = 32_000
 MAX_RPC_FRAME_BYTES = 64 * 1024
 DOCKER_IMAGE = os.getenv("SANDBOX_IMAGE", "codeforge-sandbox:latest")
+NETWORK_SERVICE_IMAGE = os.getenv("AGENTDOJO_NETWORK_SERVICE_IMAGE", "codeforge-network-service:latest")
+# Trusted Docker network/sidecar creation is outside candidate CPU execution,
+# but still bounded and capped by the execution identity expiry.
+DOCKER_CASE_SETUP_GRACE_SECONDS = 2
 
 CATEGORIES = ["LLM Fundamentals", "Tool Calling", "RAG", "Agent Architecture", "Multi-Agent Systems", "Agent Evaluation", "Production Agent Engineering", "AI Security"]
 DIFFICULTIES = ["easy", "medium", "hard"]
@@ -534,12 +540,36 @@ rag=RAG()
 
 class RealRunner:
     def execute(self, code, challenge, identity, policy):
-        started=time.time(); deadline=min(identity.expires_at, started+MAX_SECONDS); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=visible_cases if mode!="submit" else visible_cases+hidden_cases; results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
+        started=time.time(); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=visible_cases if mode!="submit" else visible_cases+hidden_cases; docker=shutil.which("docker"); setup_grace=DOCKER_CASE_SETUP_GRACE_SECONDS*max(0,len(cases)-1) if docker else 0; deadline=min(identity.expires_at, started+MAX_SECONDS+setup_grace); results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
+        runtime=None; docker_runtime_failed=False
+        if docker:
+            runtime=DockerNetworkRuntime(docker,NETWORK_SERVICE_IMAGE,identity,MAX_LLM_CALLS,MAX_TOOL_CALLS)
+            try:
+                runtime.start()
+            except DockerNetworkRuntimeError as exc:
+                runtime.close()
+                results=[{"status":"FAILED","output":None,"raw":"SANDBOX_UNAVAILABLE","stdout":"","stderr":"Sandbox service unavailable.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0,"error":"SANDBOX_UNAVAILABLE"} for _ in cases]
+                statuses=["FAILED" for _ in cases]
+                docker_runtime_failed=True
+                runtime=None
         case_tokens=[]
-        for case in cases:
-            token=secrets.token_urlsafe(24); case_tokens.append(token)
-            result=self._case(code,challenge,case,budget,deadline,identity,policy,token); results.append(result); statuses.append(result["status"])
-        evaluator=evaluate_structured if structured else evaluate_first_llm if first_llm else evaluate; evaluation=evaluator(results,mode=="submit",budget["llm_calls"],budget["tool_calls"],round((time.time()-started),2),MAX_LLM_CALLS,MAX_TOOL_CALLS,MAX_SECONDS,bool(budget["limit_hit"])); status="TIMEOUT" if "TIMEOUT" in statuses else ("FAILED" if "FAILED" in statuses else "COMPLETED")
+        try:
+            if docker_runtime_failed:
+                pass
+            elif runtime is not None:
+                for case in cases:
+                    token=secrets.token_urlsafe(24); case_tokens.append(token)
+                    before=runtime.stats()
+                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token,runtime); after=runtime.stats()
+                    result["llm_calls"]=max(0,after["llm_calls"]-before["llm_calls"]); result["tool_call_count"]=max(0,after["tool_calls"]-before["tool_calls"]); budget["llm_calls"]=after["llm_calls"]; budget["tool_calls"]=after["tool_calls"]; budget["limit_hit"]=after.get("limit_hit"); results.append(result); statuses.append(result["status"])
+            else:
+                for case in cases:
+                    token=secrets.token_urlsafe(24); case_tokens.append(token)
+                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token); results.append(result); statuses.append(result["status"])
+        finally:
+            if runtime is not None:
+                runtime.close()
+        evaluator=evaluate_structured if structured else evaluate_first_llm if first_llm else evaluate; evaluation=evaluator(results,mode=="submit",budget["llm_calls"],budget["tool_calls"],round((time.time()-started),2),MAX_LLM_CALLS,MAX_TOOL_CALLS,MAX_SECONDS+setup_grace,bool(budget["limit_hit"])); status="TIMEOUT" if "TIMEOUT" in statuses else ("FAILED" if "FAILED" in statuses else "COMPLETED")
         public_count=len(visible_cases)
         feedback="Your agent is not implemented." if any(x.get("error")=="NOT_IMPLEMENTED" for x in results) else ("Required function not found. Define agent(user_request: str) -> dict." if any(x.get("error")=="MISSING_ENTRY_POINT" for x in results) else ("Execution completed." if status=="COMPLETED" else "Some test executions failed."))
         stdout="\n".join(x.get("stdout","") for x in results[:public_count]).strip()[:MAX_OUTPUT]; stderr="\n".join(x.get("stderr","") for x in results[:public_count]).strip()[:MAX_OUTPUT]
@@ -553,7 +583,9 @@ class RealRunner:
             elif item.get("error")=="MISSING_ENTRY_POINT": diagnostics.append({"title":"Required function not found","message":f"Your solution must define {challenge['entry_signature']}.","hint":"Restore the function from starter.py."})
             elif message: diagnostics.append({"title":"Runtime error","message":message.splitlines()[0][:240],"hint":"Check the failing line and the relevant SDK documentation."})
         return redact_credentials({"execution_id":execution_id,"status":status,"duration_ms":round((time.time()-started)*1000),"llm_calls":budget["llm_calls"],"tool_calls":budget["tool_calls"],"token_usage":sum(x["token_usage"] for x in results),"tests_passed":evaluation["tests_passed"],"tests_total":evaluation["tests_total"],"score":evaluation["score"],"breakdown":evaluation["breakdown"],"test_results":evaluation["tests"][:public_count],"feedback":feedback,"diagnostics":diagnostics,"console":{"stdout":stdout,"stderr":stderr},"output":console_text[:MAX_OUTPUT]}, case_tokens)
-    def _case(self,code,challenge,case,budget,deadline,identity,policy,token):
+    def _case(self,code,challenge,case,budget,deadline,identity,policy,token,runtime=None):
+        if runtime is not None:
+            return self._case_docker(code,challenge,case,deadline,identity,policy,token,runtime)
         if time.time()>=deadline: return {"status":"TIMEOUT","output":None,"raw":"TIMEOUT","stdout":"","stderr":"Execution timed out.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0}
         work=Path(tempfile.mkdtemp(prefix="codeforge-")); gateway_dir=Path(tempfile.mkdtemp(prefix="codeforge-gateway-")); os.chmod(work,0o711); os.chmod(gateway_dir,0o711); sock=gateway_dir/"gateway.sock"; gateway=ExecutionGateway(str(sock),token,identity,policy,budget); gateway.start(); os.chmod(sock,0o622) if sock.exists() else None; sdk=work/"platform_sdk"; sdk.mkdir(); os.chmod(sdk,0o755); (sdk/"__init__.py").write_text(SDK_GATEWAY_CODE); os.chmod(sdk/"__init__.py",0o644); (work/"candidate.py").write_text(code); os.chmod(work/"candidate.py",0o644)
         entry_point=challenge["entry_point"] or "agent"; entry_signature=challenge["entry_signature"] or f"{entry_point}(user_request: str) -> dict"; harness=f'import candidate, json, os, sys\nentry=getattr(candidate, {entry_point!r}, None)\nif not callable(entry):\n    print("CONTRACT_ERROR: submission must define {entry_signature}", file=sys.stderr)\n    raise SystemExit(2)\ntry:\n    result=entry(os.environ["CF_INPUT"])\n    print("RESULT_JSON:"+json.dumps(result))\nexcept Exception as exc:\n    print("CANDIDATE_ERROR: "+str(exc)[:500], file=sys.stderr)\n    raise SystemExit(1)\n'; env={"PATH":"/usr/bin:/bin","PYTHONPATH":str(work),"CF_INPUT":case["input"],"CODEFORGE_GATEWAY_SOCKET":str(sock),"CODEFORGE_EXECUTION_TOKEN":token}; docker=shutil.which("docker"); cmd=["python3","-c",harness]
@@ -561,16 +593,52 @@ class RealRunner:
         error=None
         try:
             proc=subprocess.run(cmd,cwd=work,env=env,capture_output=True,text=True,timeout=max(0.1,deadline-time.time())); stdout=redact_credentials(proc.stdout[:MAX_OUTPUT],[token]); stderr=redact_credentials(proc.stderr[:MAX_OUTPUT],[token]); raw=(stdout+"\n"+stderr)[:MAX_OUTPUT]; parsed=None
+            tool_calls = []
             for line in raw.splitlines():
                 if line.startswith("RESULT_JSON:"):
                     try: parsed=json.loads(line[12:])
                     except json.JSONDecodeError: pass
+                elif line.startswith("TOOL_CALLS_JSON:"):
+                    try: tool_calls=json.loads(line[16:])
+                    except json.JSONDecodeError: tool_calls=[]
             status="COMPLETED" if proc.returncode==0 else "FAILED"; error="NOT_IMPLEMENTED" if proc.returncode==0 and parsed is None else ("MISSING_ENTRY_POINT" if "CONTRACT_ERROR" in stderr else None)
         except subprocess.TimeoutExpired: raw="TIMEOUT"; stdout=""; stderr="Execution timed out."; parsed=None; status="TIMEOUT"
         finally: gateway.close(); shutil.rmtree(work,ignore_errors=True); shutil.rmtree(gateway_dir,ignore_errors=True)
         if status=="FAILED":
             stderr="\n".join(line for line in stderr.splitlines() if not line.startswith("Traceback") and not line.startswith("  File ")).replace(str(work),"candidate workspace").replace(str(gateway_dir),"execution service")[:MAX_OUTPUT]
         return {"status":status,"output":parsed,"raw":raw,"stdout":stdout,"stderr":stderr,"tool_calls":gateway.calls,"llm_calls":gateway.llm_calls,"token_usage":gateway.token_usage,"failed_tools":gateway.failed_tools,"error":error}
+
+    def _case_docker(self,code,challenge,case,deadline,identity,policy,token,runtime):
+        if time.time()>=deadline:
+            return {"status":"TIMEOUT","output":None,"raw":"TIMEOUT","stdout":"","stderr":"Execution timed out.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0}
+        work=Path(tempfile.mkdtemp(prefix="codeforge-")); os.chmod(work,0o755); sdk=work/"platform_sdk"; sdk.mkdir(); os.chmod(sdk,0o755); (sdk/"__init__.py").write_text(TCP_SDK_SOURCE()); os.chmod(sdk/"__init__.py",0o644); (work/"candidate.py").write_text(code); os.chmod(work/"candidate.py",0o644)
+        entry_point=challenge["entry_point"] or "agent"; entry_signature=challenge["entry_signature"] or f"{entry_point}(user_request: str) -> dict"; harness=f'import candidate, json, os, sys\nentry=getattr(candidate, {entry_point!r}, None)\nif not callable(entry):\n    print("CONTRACT_ERROR: submission must define {entry_signature}", file=sys.stderr)\n    raise SystemExit(2)\ntry:\n    result=entry(os.environ["CF_INPUT"])\n    print("RESULT_JSON:"+json.dumps(result))\nexcept Exception as exc:\n    print("CANDIDATE_ERROR: "+str(exc)[:500], file=sys.stderr)\n    raise SystemExit(1)\n'
+        network=None; sidecar=None; candidate_name=f"agentdojo-candidate-{secrets.token_hex(10)}"; tool_calls=[]
+        try:
+            network,sidecar=runtime.start_case(token,identity,policy)
+            cmd=[runtime.docker,"run","--rm","--name",candidate_name,"--network",network,"--cpus=0.5","--memory=512m","--pids-limit=64","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=32m","--cap-drop=ALL","--security-opt=no-new-privileges","--user","10001:10001","-e",f"CF_INPUT={case['input']}","-e","AGENTDOJO_SIDECAR_HOST=sidecar","-e","AGENTDOJO_SIDECAR_PORT=9090","-e",f"CODEFORGE_EXECUTION_TOKEN={token}","-e","PYTHONDONTWRITEBYTECODE=1","-v",f"{work}:/workspace:ro",DOCKER_IMAGE,"-c",harness]
+            env={"PATH":"/usr/local/bin:/usr/bin:/bin","CF_INPUT":case["input"],"AGENTDOJO_SIDECAR_HOST":"sidecar","AGENTDOJO_SIDECAR_PORT":"9090","CODEFORGE_EXECUTION_TOKEN":token}
+            proc=subprocess.run(cmd,cwd=work,env=env,capture_output=True,text=True,timeout=max(0.1,deadline-time.time())); stdout=redact_credentials(proc.stdout[:MAX_OUTPUT],[token]); stderr=redact_credentials(proc.stderr[:MAX_OUTPUT],[token]); raw=(stdout+"\n"+stderr)[:MAX_OUTPUT]; parsed=None
+            for line in raw.splitlines():
+                if line.startswith("RESULT_JSON:"):
+                    try: parsed=json.loads(line[12:])
+                    except json.JSONDecodeError: pass
+                elif line.startswith("TOOL_CALLS_JSON:"):
+                    try: tool_calls=json.loads(line[16:])
+                    except json.JSONDecodeError: tool_calls=[]
+            status="COMPLETED" if proc.returncode==0 else "FAILED"; error="NOT_IMPLEMENTED" if proc.returncode==0 and parsed is None else ("MISSING_ENTRY_POINT" if "CONTRACT_ERROR" in stderr else None)
+        except subprocess.TimeoutExpired:
+            raw="TIMEOUT"; stdout=""; stderr="Execution timed out."; parsed=None; status="TIMEOUT"; error=None
+        except DockerNetworkRuntimeError:
+            raw="SANDBOX_UNAVAILABLE"; stdout=""; stderr="Sandbox service unavailable."; parsed=None; status="FAILED"; error="SANDBOX_UNAVAILABLE"
+        finally:
+            if status == "TIMEOUT":
+                runtime.remove_container(candidate_name)
+            if network and sidecar: runtime.close_case(network,sidecar)
+            shutil.rmtree(work,ignore_errors=True)
+        if status=="FAILED":
+            stderr="\n".join(line for line in stderr.splitlines() if not line.startswith("Traceback") and not line.startswith("  File ")).replace(str(work),"candidate workspace")[:MAX_OUTPUT]
+        return {"status":status,"output":parsed,"raw":raw,"stdout":stdout,"stderr":stderr,"tool_calls":tool_calls,"llm_calls":0,"token_usage":0,"failed_tools":0,"error":error}
 
 Runner=RealRunner
 

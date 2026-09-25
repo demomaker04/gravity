@@ -1,0 +1,103 @@
+name: Sandbox Linux Security
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "server.py"
+      - "execution/**"
+      - "Dockerfile"
+      - "Dockerfile.sandbox"
+      - "Dockerfile.network-service"
+      - "requirements.txt"
+      - "test_docker_sandbox_security.py"
+      - "test_provider_credential_isolation.py"
+      - "test_sandbox_network_*.py"
+      - ".github/workflows/sandbox-linux-security.yml"
+
+jobs:
+  native-linux-security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    env:
+      LLM_PROVIDER: mock
+      SANDBOX_IMAGE: codeforge-sandbox:latest
+      AGENTDOJO_NETWORK_SERVICE_IMAGE: codeforge-network-service:latest
+      RUN_DOCKER_NETWORK_PRODUCTION: "1"
+      RUN_DOCKER_NETWORK_ADVERSARIAL: "1"
+      RUN_DOCKER_NETWORK_ISOLATION: "1"
+      RUN_DOCKER_NETWORK_PROTOTYPE: "1"
+      RUN_DOCKER_SECURITY_INTEGRATION: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install project dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Print Linux and Docker environment
+        run: |
+          set -eux
+          uname -a
+          python --version
+          docker version
+          docker info
+
+      - name: Build sandbox images
+        run: |
+          set -eux
+          docker build -f Dockerfile.sandbox -t "$SANDBOX_IMAGE" .
+          docker build -f Dockerfile.network-service -t "$AGENTDOJO_NETWORK_SERVICE_IMAGE" .
+
+      - name: Run production network validation
+        run: python -m unittest -v test_sandbox_network_production.py
+
+      - name: Run adversarial production validation
+        run: python -m unittest -v test_sandbox_network_adversarial.py
+
+      - name: Run Docker network isolation validation
+        run: python -m unittest -v test_sandbox_network_isolation.py
+
+      - name: Run sidecar and broker prototype validation
+        run: python -m unittest -v test_sandbox_network_prototype.py
+
+      - name: Run Docker sandbox security validation
+        run: python -m unittest -v test_docker_sandbox_security.py
+
+      - name: Run provider credential isolation validation
+        run: python -m unittest -v test_provider_credential_isolation.py
+
+      - name: Run full backend suite with Docker enabled
+        run: python -m unittest discover -v
+
+      - name: Print Docker state and fail on leaked Issue #6 resources
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          docker ps -a || true
+          docker network ls || true
+
+          leaked_containers="$(docker ps -a --format '{{.Names}}' | grep -E '^(agentdojo-|codeforge-)' || true)"
+          leaked_networks="$(docker network ls --format '{{.Name}}' | grep -E '^(agentdojo-|codeforge-)' || true)"
+
+          if [ -n "$leaked_containers" ]; then
+            echo "Issue #6 test containers remain:"
+            echo "$leaked_containers"
+            exit 1
+          fi
+
+          if [ -n "$leaked_networks" ]; then
+            echo "Issue #6 test networks remain:"
+            echo "$leaked_networks"
+            exit 1
+          fi

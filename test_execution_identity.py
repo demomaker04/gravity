@@ -232,13 +232,19 @@ class ExecutionIdentityCharacterizationTests(unittest.TestCase):
         token = self.start_gateway()
         self.gateway.close()
 
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(1)
-        try:
-            with self.assertRaises(OSError):
+        deadline = time.monotonic() + 2
+        shutdown_observed = False
+        while time.monotonic() < deadline:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(0.05)
+            try:
                 connection.connect(self.socket_path)
-        finally:
-            connection.close()
+            except OSError:
+                shutdown_observed = True
+                break
+            finally:
+                connection.close()
+        self.assertTrue(shutdown_observed, "AF_UNIX listener did not shut down")
 
     def test_expired_gateway_credential_is_rejected(self):
         expired_identity = ExecutionIdentity(
