@@ -280,6 +280,118 @@ print(json.dumps(out,sort_keys=True))
         finally:
             runtime.close()
 
+    def test_closed_case_token_cannot_authorize_against_new_production_case(self):
+        identity = self._identity("credential-lifecycle")
+        policy = ChallengePolicy(True, frozenset())
+        runtime = server.DockerNetworkRuntime(
+            shutil.which("docker"),
+            server.NETWORK_SERVICE_IMAGE,
+            identity,
+            server.MAX_LLM_CALLS,
+            server.MAX_TOOL_CALLS,
+        )
+
+        def probe(network, token):
+            script = (
+                "import json,os,socket\n"
+                "request={'op':'llm','token':os.environ['PROBE_TOKEN'],"
+                "'prompt':'request: lifecycle','max_tokens':12}\n"
+                "s=socket.create_connection(('sidecar',9090),3)\n"
+                "s.sendall((json.dumps(request)+'\\n').encode())\n"
+                "raw=b''\n"
+                "while not raw.endswith(b'\\n'):\n"
+                "    chunk=s.recv(4096)\n"
+                "    if not chunk: break\n"
+                "    raw+=chunk\n"
+                "s.close()\n"
+                "print(raw.decode())\n"
+            )
+            command = [
+                runtime.docker,
+                "run",
+                "--rm",
+                "--network",
+                network,
+                "--cpus=0.5",
+                "--memory=512m",
+                "--pids-limit=64",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=32m",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user",
+                "10001:10001",
+                "-e",
+                f"PROBE_TOKEN={token}",
+                server.DOCKER_IMAGE,
+                "-c",
+                script,
+            ]
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if result.returncode:
+                return {"transport_failed": True, "returncode": result.returncode}
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            return json.loads(lines[-1]) if lines else {"transport_failed": True}
+
+        old_token = "issue6-old-case-token"
+        new_token = "issue6-new-case-token"
+        old_network = old_sidecar = None
+        new_network = new_sidecar = None
+        try:
+            runtime.start()
+            old_network, old_sidecar = runtime.start_case(old_token, identity, policy)
+            before = runtime.stats()
+            active_response = probe(old_network, old_token)
+            active = runtime.stats()
+            self.assertTrue(active_response.get("ok"), active_response)
+            self.assertEqual(active["llm_calls"], before["llm_calls"] + 1)
+
+            removed_network = old_network
+            runtime.close_case(old_network, old_sidecar)
+            old_network = old_sidecar = None
+            after_teardown = runtime.stats()
+            self.assertEqual(after_teardown["llm_calls"], active["llm_calls"])
+            self.assertEqual(after_teardown["tool_calls"], before["tool_calls"])
+
+            removed_endpoint = subprocess.run(
+                [
+                    runtime.docker,
+                    "run",
+                    "--rm",
+                    "--network",
+                    removed_network,
+                    server.DOCKER_IMAGE,
+                    "-c",
+                    "pass",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(removed_endpoint.returncode, 0)
+
+            new_network, new_sidecar = runtime.start_case(new_token, identity, policy)
+            stale_response = probe(new_network, old_token)
+            self.assertFalse(stale_response.get("ok", False), stale_response)
+            self.assertIn("credential", stale_response.get("error", ""))
+            after_stale = runtime.stats()
+            self.assertEqual(after_stale["llm_calls"], after_teardown["llm_calls"])
+            self.assertEqual(after_stale["tool_calls"], after_teardown["tool_calls"])
+        finally:
+            if old_network and old_sidecar:
+                runtime.close_case(old_network, old_sidecar)
+            if new_network and new_sidecar:
+                runtime.close_case(new_network, new_sidecar)
+            runtime.close()
+
 
 class ProductionNetworkRuntimeUnitTests(unittest.TestCase):
     @staticmethod
