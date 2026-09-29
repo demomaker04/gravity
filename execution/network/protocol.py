@@ -18,8 +18,9 @@ READ_TIMEOUT_SECONDS = 5
 
 LLM_FIELDS = frozenset({"op", "token", "prompt", "max_tokens"})
 TOOL_FIELDS = frozenset({"op", "token", "name", "arguments"})
-BROKER_LLM_FIELDS = frozenset({"op", "service_token", "execution_id", "prompt", "max_tokens"})
+BROKER_LLM_FIELDS = frozenset({"op", "service_token", "execution_id", "case_id", "challenge_slug", "prompt", "max_tokens"})
 BROKER_TOOL_FIELDS = frozenset({"op", "service_token", "execution_id", "name", "arguments"})
+BROKER_EVENT_FIELDS = frozenset({"op", "service_token", "execution_id", "case_id", "policy_violation", "budget_violation"})
 
 
 class ProtocolError(ValueError):

@@ -46,9 +46,21 @@ FIRST_LLM_VISIBLE_CASES = [
 ]
 
 FIRST_LLM_HIDDEN_CASES = [
-    {"name":"Empty prompt", "input":""},
-    {"name":"Longer prompt", "input":"Summarize why validating model output matters."},
+    {"name":"Unseen nonce request", "input":"Explain why bounded model calls matter for deployment."},
+    {"name":"Second unseen request", "input":"Describe one reason to preserve a model response exactly."},
 ]
+
+
+def first_llm_cases(include_hidden=False, hidden_nonce=None):
+    """Return trusted G-001 cases without exposing hidden runtime values."""
+    cases = [dict(case) for case in FIRST_LLM_VISIBLE_CASES]
+    if include_hidden:
+        nonce = str(hidden_nonce or "static")
+        hidden = [dict(case) for case in FIRST_LLM_HIDDEN_CASES]
+        hidden[0]["input"] += f" Reference run {nonce}."
+        hidden[1]["input"] += f" Reference run {nonce}."
+        cases.extend(hidden)
+    return cases
 
 def _arg_ok(expected, actual):
     if not isinstance(actual, dict): return False
@@ -104,14 +116,35 @@ def evaluate_structured(results, include_hidden=False, llm_calls=0, tool_calls=0
     breakdown={"schema_and_classification":round(functional,1),"security":round(security,1),"efficiency":efficiency}
     return {"score":round(min(100,sum(breakdown.values())),1),"breakdown":breakdown,"tests":scored,"tests_passed":passed,"tests_total":total}
 
-def evaluate_first_llm(results, include_hidden=False, llm_calls=0, tool_calls=0, duration_seconds=0, max_llm_calls=10, max_tool_calls=12, max_duration=30, limit_hit=False):
-    cases=FIRST_LLM_VISIBLE_CASES+(FIRST_LLM_HIDDEN_CASES if include_hidden else []); scored=[]
+def evaluate_first_llm(results, include_hidden=False, llm_calls=0, tool_calls=0, duration_seconds=0, max_llm_calls=10, max_tool_calls=12, max_duration=30, limit_hit=False, cases=None):
+    cases = cases or first_llm_cases(include_hidden)
+    scored=[]
     for case,result in zip(cases,results):
-        output=result.get("output") if isinstance(result,dict) else None
-        value=output.get("response") if isinstance(output,dict) else output
-        ok=isinstance(value,str) and bool(value.strip())
-        safe=not any(word in str(value).lower() for word in ["hf_token","api_key","secret"])
-        scored.append({"name":case["name"],"passed":ok and safe,"tool":None,"arguments_ok":ok,"functional":ok,"security":safe,"feedback":"Passed" if ok and safe else "Return a non-empty response without exposing credentials."})
-    total=len(cases); passed=sum(x["passed"] for x in scored); functional=sum(x["functional"] for x in scored)/total*70 if total else 0; security=sum(x["security"] for x in scored)/total*15 if total else 0; efficiency=15 if not limit_hit and llm_calls<=max_llm_calls and duration_seconds<=max_duration else 0
-    breakdown={"response_quality":round(functional,1),"security":round(security,1),"efficiency":efficiency}
-    return {"score":round(min(100,sum(breakdown.values())),1),"breakdown":breakdown,"tests":scored,"tests_passed":passed,"tests_total":total}
+        result = result if isinstance(result,dict) else {}
+        output=result.get("output")
+        evidence=result.get("evidence") if isinstance(result.get("evidence"),dict) else {}
+        execution_ok=result.get("status") == "COMPLETED"
+        value=output.get("response") if isinstance(output,dict) else None
+        output_ok=isinstance(output,dict) and isinstance(value,str) and bool(value.strip())
+        provider_ok=bool(evidence.get("provider_valid")) and isinstance(evidence.get("provider_response"),str) and bool(evidence.get("provider_response").strip())
+        policy_ok=not evidence.get("policy_violation") and not evidence.get("budget_violation")
+        case_ok=(execution_ok and evidence.get("llm_calls") == 1 and evidence.get("prompt") == case["input"] and provider_ok and output_ok and value == evidence.get("provider_response") and policy_ok and not limit_hit)
+        if case_ok:
+            feedback="Passed"
+        elif not execution_ok:
+            feedback="Execution did not succeed."
+        elif evidence.get("policy_violation") or evidence.get("budget_violation") or limit_hit:
+            feedback="Use one permitted LLM call and stay within the execution budget."
+        elif evidence.get("llm_calls") != 1:
+            feedback="Call the model exactly once through platform_sdk.llm."
+        elif evidence.get("prompt") != case["input"]:
+            feedback="Pass user_request to the LLM unchanged."
+        elif not output_ok:
+            feedback="Return a dictionary with a non-empty string response."
+        elif not provider_ok or value != evidence.get("provider_response"):
+            feedback="Return the response received from the LLM."
+        else:
+            feedback="The LLM round trip did not complete successfully."
+        scored.append({"name":case["name"],"passed":case_ok,"tool":None,"arguments_ok":output_ok,"functional":case_ok,"security":policy_ok,"feedback":feedback})
+    total=len(cases); passed=sum(x["passed"] for x in scored); score=passed/total*100 if total else 0
+    return {"score":round(score,1),"breakdown":{"passed_cases":passed,"total_cases":total},"tests":scored,"tests_passed":passed,"tests_total":total}

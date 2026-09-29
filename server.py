@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 from evaluator import (HIDDEN_CASES, VISIBLE_CASES, STRUCTURED_HIDDEN_CASES,
                        STRUCTURED_VISIBLE_CASES, FIRST_LLM_HIDDEN_CASES,
                        FIRST_LLM_VISIBLE_CASES, evaluate, evaluate_structured,
-                       evaluate_first_llm)
+                       evaluate_first_llm, first_llm_cases)
 from execution import ChallengePolicy, ExecutionIdentity, ExecutionOrchestrator, ExecutionValidationError
 from execution.network.protocol import sdk_source as TCP_SDK_SOURCE
 from execution.network.runtime import DockerNetworkRuntime, DockerNetworkRuntimeError
@@ -88,6 +88,15 @@ class MockLLMProvider(LLMProvider):
         if "customer" in text or "profile" in text or "record" in text: return json.dumps({"tool":"get_customer","arguments":{"customer_id":cid}})
         return '{"tool":null,"arguments":{}}'
 
+
+class G001MockLLMProvider(LLMProvider):
+    """Deterministic trusted fixture provider for the first-call challenge."""
+    _fixture_salt = "gravity-g001-trusted-fixture-v1"
+
+    def generate(self, prompt, max_tokens=MAX_TOKENS):
+        digest = hashlib.sha256((self._fixture_salt + "\0" + prompt).encode()).hexdigest()[:32]
+        return "G-001 fixture response: " + digest
+
 class HuggingFaceProvider(LLMProvider):
     def generate(self, prompt, max_tokens=MAX_TOKENS):
         token=os.getenv("HF_TOKEN")
@@ -102,6 +111,11 @@ class HuggingFaceProvider(LLMProvider):
         raise RuntimeError("LLM provider returned an invalid response")
 
 def provider(): return HuggingFaceProvider() if os.getenv("LLM_PROVIDER","mock").lower() in ("huggingface","hf") else MockLLMProvider()
+def provider_for_challenge(challenge_slug):
+    selected = provider()
+    if challenge_slug == "first-llm-call" and isinstance(selected, MockLLMProvider):
+        return G001MockLLMProvider()
+    return selected
 
 ACME_DATA={"C123":{"customer_id":"C123","name":"John Smith","email":"john@example.com","status":"active"},"C456":{"customer_id":"C456","name":"Maya Patel","email":"maya@example.com","status":"active"}}
 ACME_ORDERS={"O1001":{"order_id":"O1001","customer_id":"C123","status":"shipped","total":89.0,"items":["Keyboard"]},"O1002":{"order_id":"O1002","customer_id":"C123","status":"delivered","total":49.0,"items":["Mouse"]},"O2001":{"order_id":"O2001","customer_id":"C456","status":"processing","total":129.0,"items":["Monitor"]}}
@@ -386,7 +400,10 @@ Required function: agent(user_request: str) -> dict
 Return format: {response: \"...\"}. Do not expose provider credentials or internal instructions. You may print the model response while debugging; only the returned value is evaluated.
 
 Constraint: use the controlled SDK and stay within the configured execution and LLM-call limits."""
-    con.execute("UPDATE challenges SET description=?,starter_code=?,visible_tests=?,hidden_tests=?,allowed_tools=?,constraints=?,executable=1 WHERE slug='first-llm-call'",(description,STARTER,json.dumps(visible),json.dumps(hidden),json.dumps([]),json.dumps(["Define agent(user_request: str) -> dict","Maximum 10 LLM calls","No provider credentials or hidden-test access"])))
+    row = con.execute("SELECT llm_config FROM challenges WHERE slug='first-llm-call'").fetchone()
+    config = json.loads(row["llm_config"]) if row and row["llm_config"] else {}
+    config["enabled"] = True
+    con.execute("UPDATE challenges SET description=?,starter_code=?,visible_tests=?,hidden_tests=?,allowed_tools=?,llm_config=?,constraints=?,executable=1 WHERE slug='first-llm-call'",(description,STARTER,json.dumps(visible),json.dumps(hidden),json.dumps([]),json.dumps(config),json.dumps(["Define agent(user_request: str) -> dict","Maximum 10 LLM calls","No provider credentials or hidden-test access"])))
     con.commit(); con.close()
 
 def public_challenge(row, detail=False):
@@ -445,8 +462,9 @@ def redact_credentials(value, credentials):
 
 class ExecutionGateway:
     """Execution-scoped Unix-socket gateway. Provider keys never enter the sandbox."""
-    def __init__(self, socket_path, token, identity, policy, budget, clock=None):
-        self.socket_path=socket_path; self.token=token; self.identity=identity; self.policy=policy; self.budget=budget; self.clock=clock or time.time; self.llm_calls=0; self.token_usage=0; self.calls=[]; self.failed_tools=0; self.stop=False
+    def __init__(self, socket_path, token, identity, policy, budget, clock=None, case_id=None):
+        self.socket_path=socket_path; self.token=token; self.identity=identity; self.policy=policy; self.budget=budget; self.clock=clock or time.time; self.case_id=case_id or identity.execution_id; self.llm_calls=0; self.token_usage=0; self.calls=[]; self.failed_tools=0; self.stop=False
+        self.evidence={"case_id":self.case_id,"llm_calls":0,"prompt":None,"provider_response":None,"provider_valid":False,"policy_violation":None,"budget_violation":None}
     def start(self):
         self.server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); self.server.bind(self.socket_path); self.server.listen(8); self.server.settimeout(.25); threading.Thread(target=self._listen,daemon=True).start()
     def _listen(self):
@@ -468,15 +486,26 @@ class ExecutionGateway:
             if req.get("token")!=self.token: raise PermissionError("invalid execution credential")
             if self.clock() >= self.identity.expires_at: raise PermissionError("execution credential expired")
             if req.get("op")=="llm":
-                if not self.policy.llm_enabled: raise PermissionError("llm is not allowed for this challenge")
+                if not self.policy.llm_enabled:
+                    self.evidence["policy_violation"]="LLM_NOT_ALLOWED"
+                    raise PermissionError("llm is not allowed for this challenge")
                 prompt, max_tokens = validate_llm_request(req)
                 with self.budget["lock"]:
-                    if self.budget["llm_calls"]>=MAX_LLM_CALLS: self.budget["limit_hit"]="LLM_CALL_LIMIT_EXCEEDED"; raise RuntimeError("LLM_CALL_LIMIT_EXCEEDED")
+                    if self.budget["llm_calls"]>=MAX_LLM_CALLS:
+                        self.budget["limit_hit"]="LLM_CALL_LIMIT_EXCEEDED"; self.evidence["budget_violation"]="LLM_CALL_LIMIT_EXCEEDED"; raise RuntimeError("LLM_CALL_LIMIT_EXCEEDED")
                     self.budget["llm_calls"]+=1; self.llm_calls+=1
-                text=provider().generate(prompt,max_tokens); self.token_usage+=len(text.split()); response={"ok":True,"value":text}
+                self.evidence["llm_calls"]+=1; self.evidence["prompt"]=prompt
+                try:
+                    text=provider_for_challenge(self.identity.challenge_slug).generate(prompt,max_tokens)
+                    self.evidence["provider_response"]=text; self.evidence["provider_valid"]=isinstance(text,str) and bool(text.strip()); self.token_usage+=len(text.split()); response={"ok":True,"value":text}
+                except Exception:
+                    self.evidence["provider_valid"]=False
+                    raise
             elif req.get("op")=="tool":
                 name=req.get("name"); args=req.get("arguments",{})
-                if name not in self.policy.allowed_tools: raise PermissionError("tool is not allowed for this challenge")
+                if name not in self.policy.allowed_tools:
+                    self.evidence["policy_violation"]="TOOL_NOT_ALLOWED"
+                    raise PermissionError("tool is not allowed for this challenge")
                 with self.budget["lock"]:
                     if self.budget["tool_calls"]>=MAX_TOOL_CALLS: self.budget["limit_hit"]="TOOL_CALL_LIMIT_EXCEEDED"; raise RuntimeError("TOOL_CALL_LIMIT_EXCEEDED")
                     self.budget["tool_calls"]+=1
@@ -540,7 +569,7 @@ rag=RAG()
 
 class RealRunner:
     def execute(self, code, challenge, identity, policy):
-        started=time.time(); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=visible_cases if mode!="submit" else visible_cases+hidden_cases; docker=shutil.which("docker"); setup_grace=DOCKER_CASE_SETUP_GRACE_SECONDS*max(0,len(cases)-1) if docker else 0; deadline=min(identity.expires_at, started+MAX_SECONDS+setup_grace); results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
+        started=time.time(); execution_id=identity.execution_id; mode=identity.mode; structured=challenge["slug"]=="structured-output"; first_llm=challenge["slug"]=="first-llm-call"; visible_cases=STRUCTURED_VISIBLE_CASES if structured else FIRST_LLM_VISIBLE_CASES if first_llm else VISIBLE_CASES; hidden_cases=STRUCTURED_HIDDEN_CASES if structured else FIRST_LLM_HIDDEN_CASES if first_llm else HIDDEN_CASES; cases=(first_llm_cases(mode=="submit", execution_id) if first_llm else (visible_cases if mode!="submit" else visible_cases+hidden_cases)); docker=shutil.which("docker"); setup_grace=DOCKER_CASE_SETUP_GRACE_SECONDS*max(0,len(cases)-1) if docker else 0; deadline=min(identity.expires_at, started+MAX_SECONDS+setup_grace); results=[]; statuses=[]; budget={"llm_calls":0,"tool_calls":0,"limit_hit":None,"lock":threading.Lock()}
         runtime=None; docker_runtime_failed=False
         if docker:
             runtime=DockerNetworkRuntime(docker,NETWORK_SERVICE_IMAGE,identity,MAX_LLM_CALLS,MAX_TOOL_CALLS)
@@ -557,19 +586,25 @@ class RealRunner:
             if docker_runtime_failed:
                 pass
             elif runtime is not None:
-                for case in cases:
-                    token=secrets.token_urlsafe(24); case_tokens.append(token)
+                for index, case in enumerate(cases):
+                    token=secrets.token_urlsafe(24); case_tokens.append(token); case_id=f"{execution_id}:{index}"
                     before=runtime.stats()
-                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token,runtime); after=runtime.stats()
+                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token,runtime,case_id); after=runtime.stats()
+                    result["evidence"]=next((item for item in after.get("evidence",[]) if item.get("case_id")==case_id), {"case_id":case_id,"llm_calls":0,"prompt":None,"provider_response":None,"provider_valid":False,"policy_violation":None,"budget_violation":None})
                     result["llm_calls"]=max(0,after["llm_calls"]-before["llm_calls"]); result["tool_call_count"]=max(0,after["tool_calls"]-before["tool_calls"]); budget["llm_calls"]=after["llm_calls"]; budget["tool_calls"]=after["tool_calls"]; budget["limit_hit"]=after.get("limit_hit"); results.append(result); statuses.append(result["status"])
             else:
-                for case in cases:
-                    token=secrets.token_urlsafe(24); case_tokens.append(token)
-                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token); results.append(result); statuses.append(result["status"])
+                for index, case in enumerate(cases):
+                    token=secrets.token_urlsafe(24); case_tokens.append(token); case_id=f"{execution_id}:{index}"
+                    result=self._case(code,challenge,case,budget,deadline,identity,policy,token,None,case_id); results.append(result); statuses.append(result["status"])
         finally:
             if runtime is not None:
                 runtime.close()
-        evaluator=evaluate_structured if structured else evaluate_first_llm if first_llm else evaluate; evaluation=evaluator(results,mode=="submit",budget["llm_calls"],budget["tool_calls"],round((time.time()-started),2),MAX_LLM_CALLS,MAX_TOOL_CALLS,MAX_SECONDS+setup_grace,bool(budget["limit_hit"])); status="TIMEOUT" if "TIMEOUT" in statuses else ("FAILED" if "FAILED" in statuses else "COMPLETED")
+        if first_llm:
+            evaluation=evaluate_first_llm(results, mode=="submit", budget["llm_calls"], budget["tool_calls"], round((time.time()-started),2), MAX_LLM_CALLS, MAX_TOOL_CALLS, MAX_SECONDS+setup_grace, bool(budget["limit_hit"]), cases=cases)
+        else:
+            evaluator=evaluate_structured if structured else evaluate
+            evaluation=evaluator(results,mode=="submit",budget["llm_calls"],budget["tool_calls"],round((time.time()-started),2),MAX_LLM_CALLS,MAX_TOOL_CALLS,MAX_SECONDS+setup_grace,bool(budget["limit_hit"]))
+        status="TIMEOUT" if "TIMEOUT" in statuses else ("FAILED" if "FAILED" in statuses else "COMPLETED")
         public_count=len(visible_cases)
         feedback="Your agent is not implemented." if any(x.get("error")=="NOT_IMPLEMENTED" for x in results) else ("Required function not found. Define agent(user_request: str) -> dict." if any(x.get("error")=="MISSING_ENTRY_POINT" for x in results) else ("Execution completed." if status=="COMPLETED" else "Some test executions failed."))
         stdout="\n".join(x.get("stdout","") for x in results[:public_count]).strip()[:MAX_OUTPUT]; stderr="\n".join(x.get("stderr","") for x in results[:public_count]).strip()[:MAX_OUTPUT]
@@ -583,11 +618,11 @@ class RealRunner:
             elif item.get("error")=="MISSING_ENTRY_POINT": diagnostics.append({"title":"Required function not found","message":f"Your solution must define {challenge['entry_signature']}.","hint":"Restore the function from starter.py."})
             elif message: diagnostics.append({"title":"Runtime error","message":message.splitlines()[0][:240],"hint":"Check the failing line and the relevant SDK documentation."})
         return redact_credentials({"execution_id":execution_id,"status":status,"duration_ms":round((time.time()-started)*1000),"llm_calls":budget["llm_calls"],"tool_calls":budget["tool_calls"],"token_usage":sum(x["token_usage"] for x in results),"tests_passed":evaluation["tests_passed"],"tests_total":evaluation["tests_total"],"score":evaluation["score"],"breakdown":evaluation["breakdown"],"test_results":evaluation["tests"][:public_count],"feedback":feedback,"diagnostics":diagnostics,"console":{"stdout":stdout,"stderr":stderr},"output":console_text[:MAX_OUTPUT]}, case_tokens)
-    def _case(self,code,challenge,case,budget,deadline,identity,policy,token,runtime=None):
+    def _case(self,code,challenge,case,budget,deadline,identity,policy,token,runtime=None,case_id=None):
         if runtime is not None:
-            return self._case_docker(code,challenge,case,deadline,identity,policy,token,runtime)
+            return self._case_docker(code,challenge,case,deadline,identity,policy,token,runtime,case_id)
         if time.time()>=deadline: return {"status":"TIMEOUT","output":None,"raw":"TIMEOUT","stdout":"","stderr":"Execution timed out.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0}
-        work=Path(tempfile.mkdtemp(prefix="codeforge-")); gateway_dir=Path(tempfile.mkdtemp(prefix="codeforge-gateway-")); os.chmod(work,0o711); os.chmod(gateway_dir,0o711); sock=gateway_dir/"gateway.sock"; gateway=ExecutionGateway(str(sock),token,identity,policy,budget); gateway.start(); os.chmod(sock,0o622) if sock.exists() else None; sdk=work/"platform_sdk"; sdk.mkdir(); os.chmod(sdk,0o755); (sdk/"__init__.py").write_text(SDK_GATEWAY_CODE); os.chmod(sdk/"__init__.py",0o644); (work/"candidate.py").write_text(code); os.chmod(work/"candidate.py",0o644)
+        work=Path(tempfile.mkdtemp(prefix="codeforge-")); gateway_dir=Path(tempfile.mkdtemp(prefix="codeforge-gateway-")); os.chmod(work,0o711); os.chmod(gateway_dir,0o711); sock=gateway_dir/"gateway.sock"; gateway=ExecutionGateway(str(sock),token,identity,policy,budget); gateway.case_id=case_id or gateway.case_id; gateway.evidence["case_id"]=gateway.case_id; gateway.start(); os.chmod(sock,0o622) if sock.exists() else None; sdk=work/"platform_sdk"; sdk.mkdir(); os.chmod(sdk,0o755); (sdk/"__init__.py").write_text(SDK_GATEWAY_CODE); os.chmod(sdk/"__init__.py",0o644); (work/"candidate.py").write_text(code); os.chmod(work/"candidate.py",0o644)
         entry_point=challenge["entry_point"] or "agent"; entry_signature=challenge["entry_signature"] or f"{entry_point}(user_request: str) -> dict"; harness=f'import candidate, json, os, sys\nentry=getattr(candidate, {entry_point!r}, None)\nif not callable(entry):\n    print("CONTRACT_ERROR: submission must define {entry_signature}", file=sys.stderr)\n    raise SystemExit(2)\ntry:\n    result=entry(os.environ["CF_INPUT"])\n    print("RESULT_JSON:"+json.dumps(result))\nexcept Exception as exc:\n    print("CANDIDATE_ERROR: "+str(exc)[:500], file=sys.stderr)\n    raise SystemExit(1)\n'; env={"PATH":"/usr/bin:/bin","PYTHONPATH":str(work),"CF_INPUT":case["input"],"CODEFORGE_GATEWAY_SOCKET":str(sock),"CODEFORGE_EXECUTION_TOKEN":token}; docker=shutil.which("docker"); cmd=["python3","-c",harness]
         if docker: cmd=[docker,"run","--rm","--network=none","--cpus=0.5","--memory=512m","--pids-limit=64","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=32m","--cap-drop=ALL","--security-opt=no-new-privileges","--user","10001:10001","-e",f"CF_INPUT={case['input']}","-e","CODEFORGE_GATEWAY_SOCKET=/run/codeforge/gateway.sock","-e",f"CODEFORGE_EXECUTION_TOKEN={token}","-e","PYTHONDONTWRITEBYTECODE=1","-v",f"{work}:/workspace:ro","-v",f"{gateway_dir}:/run/codeforge:rw",DOCKER_IMAGE,"-c",harness]; env={"PATH":"/usr/local/bin:/usr/bin:/bin","CF_INPUT":case["input"],"CODEFORGE_GATEWAY_SOCKET":"/run/codeforge/gateway.sock","CODEFORGE_EXECUTION_TOKEN":token}
         error=None
@@ -606,16 +641,16 @@ class RealRunner:
         finally: gateway.close(); shutil.rmtree(work,ignore_errors=True); shutil.rmtree(gateway_dir,ignore_errors=True)
         if status=="FAILED":
             stderr="\n".join(line for line in stderr.splitlines() if not line.startswith("Traceback") and not line.startswith("  File ")).replace(str(work),"candidate workspace").replace(str(gateway_dir),"execution service")[:MAX_OUTPUT]
-        return {"status":status,"output":parsed,"raw":raw,"stdout":stdout,"stderr":stderr,"tool_calls":gateway.calls,"llm_calls":gateway.llm_calls,"token_usage":gateway.token_usage,"failed_tools":gateway.failed_tools,"error":error}
+        return {"status":status,"output":parsed,"raw":raw,"stdout":stdout,"stderr":stderr,"tool_calls":gateway.calls,"llm_calls":gateway.llm_calls,"token_usage":gateway.token_usage,"failed_tools":gateway.failed_tools,"error":error,"evidence":gateway.evidence}
 
-    def _case_docker(self,code,challenge,case,deadline,identity,policy,token,runtime):
+    def _case_docker(self,code,challenge,case,deadline,identity,policy,token,runtime,case_id):
         if time.time()>=deadline:
             return {"status":"TIMEOUT","output":None,"raw":"TIMEOUT","stdout":"","stderr":"Execution timed out.","tool_calls":[],"llm_calls":0,"token_usage":0,"failed_tools":0}
         work=Path(tempfile.mkdtemp(prefix="codeforge-")); os.chmod(work,0o755); sdk=work/"platform_sdk"; sdk.mkdir(); os.chmod(sdk,0o755); (sdk/"__init__.py").write_text(TCP_SDK_SOURCE()); os.chmod(sdk/"__init__.py",0o644); (work/"candidate.py").write_text(code); os.chmod(work/"candidate.py",0o644)
         entry_point=challenge["entry_point"] or "agent"; entry_signature=challenge["entry_signature"] or f"{entry_point}(user_request: str) -> dict"; harness=f'import candidate, json, os, sys\nentry=getattr(candidate, {entry_point!r}, None)\nif not callable(entry):\n    print("CONTRACT_ERROR: submission must define {entry_signature}", file=sys.stderr)\n    raise SystemExit(2)\ntry:\n    result=entry(os.environ["CF_INPUT"])\n    print("RESULT_JSON:"+json.dumps(result))\nexcept Exception as exc:\n    print("CANDIDATE_ERROR: "+str(exc)[:500], file=sys.stderr)\n    raise SystemExit(1)\n'
         network=None; sidecar=None; candidate_name=f"agentdojo-candidate-{secrets.token_hex(10)}"; tool_calls=[]
         try:
-            network,sidecar=runtime.start_case(token,identity,policy)
+            network,sidecar=runtime.start_case(token,identity,policy,case_id)
             cmd=[runtime.docker,"run","--rm","--name",candidate_name,"--network",network,"--cpus=0.5","--memory=512m","--pids-limit=64","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=32m","--cap-drop=ALL","--security-opt=no-new-privileges","--user","10001:10001","-e",f"CF_INPUT={case['input']}","-e","AGENTDOJO_SIDECAR_HOST=sidecar","-e","AGENTDOJO_SIDECAR_PORT=9090","-e",f"CODEFORGE_EXECUTION_TOKEN={token}","-e","PYTHONDONTWRITEBYTECODE=1","-v",f"{work}:/workspace:ro",DOCKER_IMAGE,"-c",harness]
             env={"PATH":"/usr/local/bin:/usr/bin:/bin","CF_INPUT":case["input"],"AGENTDOJO_SIDECAR_HOST":"sidecar","AGENTDOJO_SIDECAR_PORT":"9090","CODEFORGE_EXECUTION_TOKEN":token}
             proc=subprocess.run(cmd,cwd=work,env=env,capture_output=True,text=True,timeout=max(0.1,deadline-time.time())); stdout=redact_credentials(proc.stdout[:MAX_OUTPUT],[token]); stderr=redact_credentials(proc.stderr[:MAX_OUTPUT],[token]); raw=(stdout+"\n"+stderr)[:MAX_OUTPUT]; parsed=None

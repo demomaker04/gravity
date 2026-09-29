@@ -13,9 +13,11 @@ import threading
 import time
 
 from server import MAX_LLM_CALLS, MAX_TOKENS, acme_tool, provider
+from server import provider_for_challenge
 
 from .protocol import (
     BROKER_LLM_FIELDS,
+    BROKER_EVENT_FIELDS,
     BROKER_TOOL_FIELDS,
     MAX_FRAME_BYTES,
     ProtocolError,
@@ -104,20 +106,56 @@ class Broker:
             if set(request) != {"op", "service_token", "execution_id"}:
                 raise ProtocolError("invalid stats request")
             with self.lock:
-                budget = dict(self.budgets.get(execution_id, {"llm": 0, "tool": 0, "limit_hit": None}))
-            return {"ok": True, "value": {"llm_calls": budget["llm"], "tool_calls": budget["tool"], "limit_hit": budget.get("limit_hit")}}
+                budget = dict(self.budgets.get(execution_id, {"llm": 0, "tool": 0, "limit_hit": None, "evidence": []}))
+            return {"ok": True, "value": {"llm_calls": budget["llm"], "tool_calls": budget["tool"], "limit_hit": budget.get("limit_hit"), "evidence": list(budget.get("evidence", []))}}
+        if operation == "event":
+            validate_operation_fields(request, BROKER_EVENT_FIELDS)
+            case_id = request.get("case_id")
+            if not isinstance(case_id, str) or not case_id:
+                raise ValueError("case identity is required")
+            with self.lock:
+                budget = self.budgets.setdefault(execution_id, {"llm": 0, "tool": 0, "limit_hit": None, "evidence": []})
+                evidence = next((item for item in budget["evidence"] if item.get("case_id") == case_id), None)
+                if evidence is None:
+                    evidence = {"case_id":case_id,"llm_calls":0,"prompt":None,"provider_response":None,"provider_valid":False,"policy_violation":None,"budget_violation":None}
+                    budget["evidence"].append(evidence)
+                evidence["policy_violation"] = request.get("policy_violation") or evidence.get("policy_violation")
+                evidence["budget_violation"] = request.get("budget_violation") or evidence.get("budget_violation")
+            return {"ok": True, "value": {"recorded": True}}
         if operation == "llm":
             validate_operation_fields(request, BROKER_LLM_FIELDS)
             prompt = request.get("prompt")
             max_tokens = request.get("max_tokens", MAX_TOKENS)
+            case_id = request.get("case_id")
+            if not isinstance(case_id, str) or not case_id:
+                raise ValueError("case identity is required")
+            with self.lock:
+                budget = self.budgets.setdefault(execution_id, {"llm": 0, "tool": 0, "limit_hit": None, "evidence": []})
+                evidence = next((item for item in budget["evidence"] if item.get("case_id") == case_id), None)
+                if evidence is None:
+                    evidence = {"case_id":case_id,"llm_calls":0,"prompt":None,"provider_response":None,"provider_valid":False,"policy_violation":None,"budget_violation":None}
+                    budget["evidence"].append(evidence)
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("prompt must be a non-empty string")
             if len(prompt) > 32_000:
                 raise ValueError("prompt exceeds maximum length")
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 0 < max_tokens <= MAX_TOKENS:
                 raise ValueError("max_tokens is invalid")
-            self._consume(execution_id, "llm")
-            return {"ok": True, "value": self.provider.generate(prompt, max_tokens)}
+            try:
+                self._consume(execution_id, "llm")
+            except RuntimeError as exc:
+                evidence["budget_violation"] = str(exc)
+                raise
+            evidence["llm_calls"] += 1
+            evidence["prompt"] = prompt
+            try:
+                value = provider_for_challenge(request.get("challenge_slug")).generate(prompt, max_tokens)
+                evidence["provider_response"] = value
+                evidence["provider_valid"] = isinstance(value, str) and bool(value.strip())
+                return {"ok": True, "value": value}
+            except Exception:
+                evidence["provider_valid"] = False
+                raise
         if operation == "tool":
             validate_operation_fields(request, BROKER_TOOL_FIELDS)
             if not isinstance(request.get("name"), str) or not isinstance(request.get("arguments"), dict):
@@ -128,7 +166,7 @@ class Broker:
 
     def _consume(self, execution_id, kind):
         with self.lock:
-            budget = self.budgets.setdefault(execution_id, {"llm": 0, "tool": 0, "limit_hit": None})
+            budget = self.budgets.setdefault(execution_id, {"llm": 0, "tool": 0, "limit_hit": None, "evidence": []})
             maximum = self.max_llm_calls if kind == "llm" else self.max_tool_calls
             if budget[kind] >= maximum:
                 budget["limit_hit"] = kind.upper() + "_CALL_LIMIT_EXCEEDED"

@@ -30,7 +30,7 @@ def _safe_error(exc: Exception) -> str:
 
 
 class Sidecar:
-    def __init__(self, host="0.0.0.0", port=9090, token=None, identity=None, policy=None, broker_host="broker", broker_port=9100, service_token=None, clock=None):
+    def __init__(self, host="0.0.0.0", port=9090, token=None, identity=None, policy=None, broker_host="broker", broker_port=9100, service_token=None, clock=None, case_id=None):
         self.host = host
         self.port = int(port)
         self.token = token or os.environ.get("CODEFORGE_EXECUTION_TOKEN", "")
@@ -40,6 +40,7 @@ class Sidecar:
         self.broker_port = int(broker_port)
         self.service_token = service_token or os.environ.get("AGENTDOJO_BROKER_TOKEN", "")
         self.clock = clock or time.time
+        self.case_id = case_id or (identity.execution_id if identity is not None else "")
         self.stop = threading.Event()
         self.server = None
 
@@ -91,6 +92,7 @@ class Sidecar:
         operation = request.get("op")
         if operation == "llm":
             if not self.policy.llm_enabled:
+                self._record_event(policy_violation="LLM_NOT_ALLOWED")
                 raise PermissionError("llm is not allowed for this challenge")
             validate_operation_fields(request, LLM_FIELDS)
             prompt, max_tokens = validate_llm_request(request)
@@ -98,6 +100,8 @@ class Sidecar:
                 "op": "llm",
                 "service_token": self.service_token,
                 "execution_id": self.identity.execution_id,
+                "case_id": self.case_id,
+                "challenge_slug": self.identity.challenge_slug,
                 "prompt": prompt,
                 "max_tokens": max_tokens,
             }
@@ -106,6 +110,7 @@ class Sidecar:
             name = request.get("name")
             arguments = request.get("arguments", {})
             if name not in self.policy.allowed_tools:
+                self._record_event(policy_violation="TOOL_NOT_ALLOWED")
                 raise PermissionError("tool is not allowed for this challenge")
             if not isinstance(arguments, dict):
                 raise ValueError("tool arguments must be an object")
@@ -122,6 +127,19 @@ class Sidecar:
             return rpc(self.broker_host, self.broker_port, broker_request)
         except (OSError, TimeoutError) as exc:
             raise RuntimeError("broker unavailable") from exc
+
+    def _record_event(self, policy_violation=None, budget_violation=None):
+        try:
+            rpc(self.broker_host, self.broker_port, {
+                "op": "event",
+                "service_token": self.service_token,
+                "execution_id": self.identity.execution_id,
+                "case_id": self.case_id,
+                "policy_violation": policy_violation,
+                "budget_violation": budget_violation,
+            })
+        except (OSError, TimeoutError):
+            pass
 
 
 def _trusted_configuration():
@@ -145,6 +163,7 @@ def main():
         broker_host=os.environ.get("AGENTDOJO_BROKER_HOST", "broker"),
         broker_port=int(os.environ.get("AGENTDOJO_BROKER_PORT", "9100")),
         service_token=os.environ.get("AGENTDOJO_BROKER_TOKEN"),
+        case_id=os.environ.get("AGENTDOJO_CASE_ID"),
     ).serve_forever()
 
 

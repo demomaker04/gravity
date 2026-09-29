@@ -138,7 +138,7 @@ class DockerNetworkRuntime:
             raise DockerNetworkRuntimeError("broker statistics unavailable")
         return response["value"]
 
-    def start_case(self, token, identity: ExecutionIdentity, policy: ChallengePolicy):
+    def start_case(self, token, identity: ExecutionIdentity, policy: ChallengePolicy, case_id=None):
         suffix = secrets.token_hex(10)
         network = f"agentdojo-case-{suffix}"
         sidecar = f"agentdojo-sidecar-{suffix}"
@@ -165,6 +165,7 @@ class DockerNetworkRuntime:
             "AGENTDOJO_BROKER_HOST": "broker",
             "AGENTDOJO_BROKER_PORT": "9100",
             "AGENTDOJO_BROKER_TOKEN": self.service_token,
+            "AGENTDOJO_CASE_ID": case_id or identity.execution_id,
         }
         command = self._service_command(
             sidecar,
